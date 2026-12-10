@@ -12,7 +12,7 @@ from config.configuration_cow import prepare_configuration_cow_update
 from config.configuration_resolution import SYSTEM_TENANT_ID, agent_wire_name_from_doc
 from config.tool_configuration_schema import tool_doc_matches_allow_ref
 from sandbox.host_cli import run_host_cli
-from storage.tool_doc_storage import delete_tool_document, get_mcp_tool_configurations
+from storage.tool_doc_storage import delete_tool_document
 from tools.mcp_package_storage import (
     claim_mcp_built_image_deletion,
     claim_mcp_package_deletion,
@@ -25,7 +25,12 @@ from tools.mcp_package_storage import (
     release_mcp_package_deletion,
 )
 from tools.mcp_delete_lease_heartbeat import McpDeleteLeaseHeartbeat, McpDeleteLeaseLost
-from tools.mcp_runtime_scope import MCP_TENANT_SCOPE_PROJECT_ID
+from tools.mcp_runtime_scope import (
+    MCP_TENANT_SCOPE_PROJECT_ID,
+    load_startup_timeout_sibling_docs,
+    startup_timeout_seconds_across_tool_docs,
+    startup_timeout_seconds_from_runtime,
+)
 from tools.mcp_zip_service import cleanup_prior_upload_extract
 
 
@@ -81,6 +86,7 @@ class McpServerResource:
     restart_runtime: dict[str, Any] | None
     is_zip_hosted: bool
     tool_docs: list[dict[str, Any]]
+    startup_timeout_docs: list[dict[str, Any]]
     built_image_doc_ids: list[str]
     image_tags: list[str]
     package_docs: list[dict[str, Any]]
@@ -109,12 +115,18 @@ class McpServerResource:
         mode = str(runtime.get("mode") or "http").strip().lower()
         if mode != "streamable-http":
             raise McpLifecycleConflict("Restart is supported only for streamable-http ZIP MCP servers")
+        timeout_docs = self.startup_timeout_docs or self.tool_docs
+        if timeout_docs:
+            startup_timeout = startup_timeout_seconds_across_tool_docs(timeout_docs)
+        else:
+            startup_timeout = startup_timeout_seconds_from_runtime(self.runtime)
         return {
             **self.runtime_key(),
             "image": image,
             "container_port": int(runtime.get("container_port") or 8080),
             "endpoint_path": str(runtime.get("path") or runtime.get("endpoint_path") or "/mcp"),
             "mode": "streamable-http",
+            "startup_timeout_seconds": startup_timeout,
             "docker_env_vars": runtime.get("docker_env_vars")
             if isinstance(runtime.get("docker_env_vars"), dict)
             else None,
@@ -361,19 +373,17 @@ class McpServerLifecycle:
         )
 
     async def _load_resource(self, *, tenant_id: str, server_id: str) -> McpServerResource:
-        docs = await get_mcp_tool_configurations(
-            self._storage, enabled_only=False, tenant_id=tenant_id
+        docs = await load_startup_timeout_sibling_docs(
+            self._storage, tenant_id, server_id
         )
         tools = [
             doc
             for doc in docs
-            if isinstance(doc, dict)
-            and doc.get("source") == "mcp_server"
-            and str(doc.get("tenant_id") or "__root__") == tenant_id
-            and str(doc.get("mcp_server") or "").strip() == server_id
+            if str(doc.get("tenant_id") or "__root__") == tenant_id
         ]
         if not tools:
             raise McpServerNotFound(f"MCP server '{server_id}' was not found")
+        startup_timeout_docs = docs
         runtime = _external_mcp_runtime(tools[0])
         restart_runtimes = [_restart_runtime_from_tool(tool) for tool in tools]
         restart_runtime = (
@@ -429,6 +439,7 @@ class McpServerLifecycle:
             restart_runtime=restart_runtime,
             is_zip_hosted=is_zip_hosted,
             tool_docs=tools,
+            startup_timeout_docs=startup_timeout_docs,
             built_image_doc_ids=[str(doc["_id"]) for doc in zip_images],
             image_tags=image_tags,
             package_docs=package_docs,

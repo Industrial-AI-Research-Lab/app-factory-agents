@@ -17,14 +17,42 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator, HttpUrl
+from pydantic import (
+    BaseModel,
+    Field,
+    ConfigDict,
+    field_validator,
+    model_serializer,
+    model_validator,
+    HttpUrl,
+)
 from pydantic_core.core_schema import ValidationInfo
 
 from schemas.checkpoints import A2ACheckpointConfig
+from schemas.node_bounds import (
+    MAP_BOUNDS,
+    MAX_OUTPUT_REPAIRS_BOUNDS,
+    MAX_TOOL_FAILURES_BOUNDS,
+    REJECT_RETRY_BOUNDS,
+)
 from llm.agent_model_params import DEFAULT_AGENT_MODEL
+
+
+def _map_setting_field(name: str, meaning: str):
+    low, high, default = MAP_BOUNDS[name]
+    return Field(
+        None,
+        strict=True,
+        ge=low,
+        le=high,
+        description=f"map only: {meaning} (default {default})",
+    )
 
 AGENT_ID_PATTERN = r"^[a-z][a-z0-9_]{1,63}$"
 AGENT_ID_DESCRIPTION = "Lowercase letters, digits, underscores. Must start with a letter. Length 2-64. Example: coding_agent"
+# Static GET segments of the agents router that AGENT_ID_PATTERN also matches: an agent
+# with such an id could be written but never read back by id.
+RESERVED_AGENT_IDS = frozenset({"categories"})
 SHORT_DESCRIPTION_MAX_LEN = 256
 WORKFLOW_PROMPT_NAME_MAX_LEN = 200
 WORKFLOW_PROMPT_TEXT_MAX_LEN = 20000
@@ -245,6 +273,23 @@ def _normalize_optional_string_list(value: Optional[List[str]]) -> Optional[List
 # Agent Configurations
 # =====================================================================
 
+CATEGORY_UNASSIGNED = "__unassigned__"
+AGENT_CATEGORY_MAX_LEN = 64
+
+
+def normalize_agent_category(value: object) -> str:
+    text = str(value or "").strip()
+    if text == CATEGORY_UNASSIGNED:
+        return ""
+    return text
+
+
+def _validate_agent_category_input(value: object) -> str:
+    if value is not None and not isinstance(value, str):
+        raise ValueError("category must be a string")
+    return normalize_agent_category(value)
+
+
 class AgentConfigurationCreate(BaseModel):
     """Request body for creating a new agent configuration."""
     id: str = Field(..., pattern=AGENT_ID_PATTERN, description=AGENT_ID_DESCRIPTION)
@@ -269,6 +314,11 @@ class AgentConfigurationCreate(BaseModel):
     long_description: Optional[str] = Field(
         None,
         description="Optional detailed description for forms",
+    )
+    category: str = Field(
+        "",
+        max_length=AGENT_CATEGORY_MAX_LEN,
+        description="UI grouping only; empty means uncategorized. Ignored by workflows and the runtime.",
     )
     agent_class: str = Field("GenericAgent", description="Python class name")
     model: str = Field(DEFAULT_AGENT_MODEL, description="LLM model identifier")
@@ -301,6 +351,18 @@ class AgentConfigurationCreate(BaseModel):
         None,
         description="Per-plugin partial config overrides: plugin name -> settings (agent level of the agent > run > tenant chain, ADR-0004)",
     )
+
+    @field_validator("id")
+    @classmethod
+    def reject_reserved_id(cls, value: str) -> str:
+        if value in RESERVED_AGENT_IDS:
+            raise ValueError(f"agent id '{value}' is reserved by the agents API")
+        return value
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str:
+        return _validate_agent_category_input(value)
 
     @field_validator("allowed_tools", "allowed_mcp_tools")
     @classmethod
@@ -346,6 +408,7 @@ class AgentConfigurationUpdate(BaseModel):
     description: Optional[str] = None
     short_description: Optional[str] = Field(None, max_length=SHORT_DESCRIPTION_MAX_LEN)
     long_description: Optional[str] = None
+    category: Optional[str] = Field(None, max_length=AGENT_CATEGORY_MAX_LEN)
     model: Optional[str] = None
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
     system_prompt: Optional[str] = None
@@ -373,6 +436,13 @@ class AgentConfigurationUpdate(BaseModel):
         if not text:
             raise ValueError("type must be a non-empty string")
         return text
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str:
+        # An explicit null clears the category: the persist path drops None values,
+        # so passing None through would silently keep the old one.
+        return _validate_agent_category_input(value)
 
     @field_validator("allowed_tools", "allowed_mcp_tools")
     @classmethod
@@ -482,6 +552,11 @@ class AgentBulkEnabledResponse(BaseModel):
     )
 
 
+class AgentCategoriesResponse(BaseModel):
+    """Distinct non-empty agent categories visible to the caller, disabled agents included."""
+    items: List[str] = Field(default_factory=list)
+
+
 class AgentWorkflowUsageResponse(BaseModel):
     """Workflow definition that directly references an agent."""
     id: str
@@ -498,6 +573,7 @@ class AgentConfigurationResponse(BaseModel):
     description: str = ""
     short_description: str = ""
     long_description: Optional[str] = None
+    category: str = ""
     agent_class: str = "GenericAgent"
     model: str = DEFAULT_AGENT_MODEL
     temperature: Optional[float] = None
@@ -559,6 +635,11 @@ class AgentConfigurationResponse(BaseModel):
             data.setdefault("allowed_mcp_tools", [])
             data = _coerce_entity_descriptions(data)
         return data
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str:
+        return normalize_agent_category(value)
 
     @field_validator("allowed_delegation_targets")
     @classmethod
@@ -639,14 +720,10 @@ class WorkflowNode(BaseModel):
         description="map only: field of a dict item that names it in progress events"
         " and the node result; short id strings and ints name themselves",
     )
-    batch_size: Optional[int] = Field(
-        None, strict=True, ge=1, le=50, description="map only: items per task (default 1)"
-    )
-    concurrency: Optional[int] = Field(
-        None, strict=True, ge=1, le=16, description="map only: tasks running at once (default 4)"
-    )
-    max_item_attempts: Optional[int] = Field(
-        None, strict=True, ge=1, le=5, description="map only: attempts per item (default 2)"
+    batch_size: Optional[int] = _map_setting_field("batch_size", "items per task")
+    concurrency: Optional[int] = _map_setting_field("concurrency", "tasks running at once")
+    max_item_attempts: Optional[int] = _map_setting_field(
+        "max_item_attempts", "attempts per item"
     )
     item_checks: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -688,18 +765,21 @@ class WorkflowNode(BaseModel):
     )
     max_retries: Optional[int] = Field(None, ge=0, le=10)
     max_tool_failures: Optional[int] = Field(
-        None, strict=True, ge=1, le=10,
+        None,
+        strict=True,
+        ge=MAX_TOOL_FAILURES_BOUNDS[0],
+        le=MAX_TOOL_FAILURES_BOUNDS[1],
         description="Phase attempt stops when any tool reaches this many failed calls. "
         "Successful calls do not reset the count. Absent disables the limit.",
     )
     max_output_repairs: Optional[int] = Field(
         None,
         strict=True,
-        ge=0,
-        le=5,
+        ge=MAX_OUTPUT_REPAIRS_BOUNDS[0],
+        le=MAX_OUTPUT_REPAIRS_BOUNDS[1],
         description="phase and map (per item task): extra model turns, in the same "
         "session, that an exact-value agent gets when its final JSON names a "
-        "reference the run cannot resolve. Absent or 0 fails the task on the first "
+        "reference the run cannot resolve or violates output_schema. Absent or 0 fails on the first "
         "such answer.",
     )
     output_schema: Optional[Dict[str, Any]] = None
@@ -729,15 +809,19 @@ class WorkflowNode(BaseModel):
             "re-runs its upstream phase"
         ),
     )
+    refine_checks: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="validator only: value_relation checks against previous output during refinement",
+    )
     max_reject_retries: Optional[int] = Field(
         None,
-        ge=0,
-        le=10,
+        ge=REJECT_RETRY_BOUNDS[0],
+        le=REJECT_RETRY_BOUNDS[1],
         description=(
-            "validator only: cap on how many times this validator may reject-and-retry "
-            "before the run fails loudly (validator_retry_limit_exhausted). Bounds LLM "
-            "spend on the validator→rejected→phase loop below the global max_iterations. "
-            "Absent = no per-validator cap (old behavior). AppFactory-77 F3, ADR-0011."
+            "validator and map: how many times the node may reject-and-retry before "
+            "the run fails loudly (validator_retry_limit_exhausted / "
+            "map_retry_limit_exhausted), bounding LLM spend on its rejected-edge loop "
+            "below the global max_iterations. Absent = no per-node cap."
         ),
     )
 
@@ -812,6 +896,14 @@ class WorkflowDefinitionCreate(BaseModel):
             "pre-fills the request field. Empty by default."
         ),
     )
+    tenant_id: Optional[str] = Field(
+        None,
+        max_length=128,
+        description=(
+            "Tenant to create the workflow in; defaults to the caller's own. Only root may "
+            "name another tenant: a registered one or __system__."
+        ),
+    )
 
     @field_validator("execution_mode", mode="before")
     @classmethod
@@ -824,6 +916,16 @@ class WorkflowDefinitionCreate(BaseModel):
     @classmethod
     def normalize_default_reads(cls, value: Optional[List[str]]) -> Optional[List[str]]:
         return _normalize_context_key_list(value)
+
+    @field_validator("tenant_id")
+    @classmethod
+    def normalize_tenant_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("tenant_id must not be empty")
+        return normalized
 
 
 class WorkflowDefinitionUpdate(BaseModel):
@@ -866,9 +968,32 @@ class WorkflowDefinitionUpdate(BaseModel):
         return _normalize_context_key_list(value)
 
 
+class WorkflowAuthorDisplay(BaseModel):
+    kind: Literal["user", "platform_admin", "system", "unknown"]
+    name: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler):
+        return {k: v for k, v in handler(self).items() if v is not None}
+
+
+def _coerce_optional_datetime(value: Any) -> Optional[datetime]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
 class WorkflowDefinitionResponse(BaseModel):
     """Response body for a single workflow definition."""
     id: str = Field(..., validation_alias="_id")
+    tenant_id: Optional[str] = None
     name: str
     display_name: Optional[str] = None
     description: str = ""
@@ -898,13 +1023,32 @@ class WorkflowDefinitionResponse(BaseModel):
     # Lenient (dicts, not WorkflowPrompt) for the same reason as nodes/edges above:
     # a GET must not 500 on a row a non-API write path may have stored malformed.
     prompts: List[Dict[str, Any]] = Field(default_factory=list)
+    # Optional with no "now"/"system" defaults: missing stamps must stay missing.
+    created_at: Optional[datetime] = None
+    created_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[str] = None
+    created_by_display: WorkflowAuthorDisplay = Field(
+        default_factory=lambda: WorkflowAuthorDisplay(kind="unknown"),
+    )
+    updated_by_display: WorkflowAuthorDisplay = Field(
+        default_factory=lambda: WorkflowAuthorDisplay(kind="unknown"),
+    )
 
     model_config = {"populate_by_name": True}
 
     @model_validator(mode="before")
     @classmethod
     def coerce_descriptions(cls, data):
-        return _coerce_entity_descriptions(data)
+        if isinstance(data, dict):
+            for key in ("created_by", "updated_by", "_id", "id"):
+                if key in data and type(data[key]).__name__ == "ObjectId":
+                    data[key] = str(data[key])
+            for key in ("created_at", "updated_at"):
+                if key in data:
+                    data[key] = _coerce_optional_datetime(data[key])
+            data = _coerce_entity_descriptions(data)
+        return data
 
     @field_validator("execution_mode", mode="before")
     @classmethod
@@ -947,7 +1091,7 @@ class DAGValidationResult(BaseModel):
 
 WIRE_TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{1,63}$"
 MCP_RPC_NAME_PATTERN = r"^[a-zA-Z0-9_-]+$"
-TOOL_CATEGORY_UNASSIGNED = "__unassigned__"
+TOOL_CATEGORY_UNASSIGNED = CATEGORY_UNASSIGNED
 
 
 def _normalize_stored_tool_category(value: object) -> str:
@@ -1115,6 +1259,7 @@ class ToolConfigurationResponse(BaseModel):
     enabled: bool = True
     tenant_id: Optional[str] = None
     version: str = ""
+    code_defined: bool = False
 
     model_config = {"populate_by_name": True}
 
@@ -1143,6 +1288,9 @@ class MCPToolBatchItem(BaseModel):
     name: str = Field(..., max_length=128, description="MCP RPC / tools/call name")
     description: str = ""
     tool_schema: Optional[Dict[str, Any]] = Field(None, alias="schema")
+    annotations: Optional[Dict[str, Any]] = Field(
+        None, description="MCP tool annotations as discovered (readOnlyHint, ...)"
+    )
 
     model_config = {"populate_by_name": True}
 
@@ -1202,40 +1350,41 @@ class A2AOAuth2GrantType(str, Enum):
 class A2AAuthConfig(BaseModel):
     # Named for A2A historically; now the single outbound-auth block for A2A AND external
     # MCP servers (same shape, same validator, same provider) so the two cannot drift.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     type: A2AAuthType = Field(default=A2AAuthType.NONE)
-    token: str | None = Field(None, description="Direct token/key — stored in the DB and masked in responses (alternative to token_env)")
-    token_env: str | None = Field(None, description="Name of a backend env var holding the token (alternative to token); used only when token is blank")
-    header_name: str | None = Field(None, description="Custom header name for API key (default: X-API-Key); with oauth2, an extra header carrying token/token_env next to the bearer, e.g. a gateway key")
+    token: str | None = Field(None, description="Direct token or API key, stored in the DB and masked in responses")
+    token_env: str | None = Field(None, description="Legacy field. Backend environment variable references are disabled.")
+    header_name: str | None = Field(None, description="Custom header name for API key (default: X-API-Key). With OAuth2, an extra header carrying token alongside the bearer.")
 
     # OAuth2 fields (type == "oauth2"): the client fetches a short-lived bearer token
     # from token_url and refreshes it automatically, instead of storing a static token.
     token_url: str | None = Field(None, description="OAuth2 token endpoint, e.g. Keycloak .../protocol/openid-connect/token")
     client_id: str | None = Field(None, description="OAuth2 client_id")
-    client_secret: str | None = Field(None, description="OAuth2 client_secret (confidential client) — stored in the DB and masked in responses (alternative to client_secret_env)")
-    client_secret_env: str | None = Field(None, description="Backend env var holding the client_secret (used only when client_secret is blank)")
+    client_secret: str | None = Field(None, description="OAuth2 client secret, stored in the DB and masked in responses")
+    client_secret_env: str | None = Field(None, description="Legacy field. Backend environment variable references are disabled.")
     grant_type: A2AOAuth2GrantType | None = Field(None, description="client_credentials (service account) or refresh_token (offline token)")
-    refresh_token: str | None = Field(None, description="Refresh/offline token for the refresh_token grant — stored in the DB and masked in responses (alternative to refresh_token_env)")
-    refresh_token_env: str | None = Field(None, description="Backend env var holding the refresh token (used only when refresh_token is blank)")
+    refresh_token: str | None = Field(None, description="OAuth2 refresh or offline token, stored in the DB and masked in responses")
+    refresh_token_env: str | None = Field(None, description="Legacy field. Backend environment variable references are disabled.")
     scope: str | None = Field(None, description="Space-separated OAuth2 scopes, e.g. 'openid profile email offline_access'")
 
     @model_validator(mode='after')
     def validate_auth_config(self) -> 'A2AAuthConfig':
         if self.type in [A2AAuthType.BEARER, A2AAuthType.API_KEY] and not (self.token or self.token_env):
-            raise ValueError(f'{self.type.value} auth requires either a token or token_env')
+            raise ValueError(f'{self.type.value} auth requires a token')
         if self.type == A2AAuthType.OAUTH2:
             if not self.token_url or not self.client_id:
                 raise ValueError('oauth2 auth requires token_url and client_id')
             if not self.grant_type:
                 raise ValueError('oauth2 auth requires grant_type (client_credentials or refresh_token)')
             if self.grant_type == A2AOAuth2GrantType.CLIENT_CREDENTIALS and not (self.client_secret or self.client_secret_env):
-                raise ValueError('client_credentials grant requires client_secret or client_secret_env')
+                raise ValueError('client_credentials grant requires client_secret')
             if self.grant_type == A2AOAuth2GrantType.REFRESH_TOKEN and not (self.refresh_token or self.refresh_token_env):
-                raise ValueError('refresh_token grant requires refresh_token or refresh_token_env')
-            has_header_value = bool(self.token or self.token_env)
-            if self.header_name and not has_header_value:
-                raise ValueError('oauth2 header_name requires a token or token_env')
-            if has_header_value and not self.header_name:
-                raise ValueError('oauth2 token/token_env is only sent under header_name; set header_name')
+                raise ValueError('refresh_token grant requires refresh_token')
+            if self.header_name and not (self.token or self.token_env):
+                raise ValueError('oauth2 header_name requires a token')
+            if self.token and not self.header_name:
+                raise ValueError('oauth2 token requires header_name')
             if self.header_name and self.header_name.strip().lower() == 'authorization':
                 raise ValueError('oauth2 header_name cannot be Authorization: the bearer token uses it')
         return self
@@ -1244,6 +1393,22 @@ class A2AAuthConfig(BaseModel):
 # Directly-stored auth secrets to mask in API responses; the matching *_env fields are
 # variable NAMES (not secrets). Shared by A2A and external-MCP response masking.
 AUTH_SECRET_FIELDS = ("token", "client_secret", "refresh_token")
+AUTH_ENV_FIELDS = frozenset(f"{field}_env" for field in AUTH_SECRET_FIELDS)
+
+
+class IntegrationAuthEnvError(ValueError):
+    def __init__(self):
+        super().__init__(
+            "Backend environment variable references are disabled for integration auth. "
+            "Remove the reference and enter the credential in the integration settings."
+        )
+
+
+def reject_auth_env_references(auth: A2AAuthConfig | dict | None) -> None:
+    if isinstance(auth, A2AAuthConfig):
+        auth = auth.model_dump(include=AUTH_ENV_FIELDS)
+    if isinstance(auth, dict) and any(auth.get(field) not in (None, "") for field in AUTH_ENV_FIELDS):
+        raise IntegrationAuthEnvError()
 
 
 # =====================================================================
@@ -1258,6 +1423,8 @@ class MCPHeaderPair(BaseModel):
 
 class MCPServerDiscoverRequest(BaseModel):
     """Request to discover tools from an external MCP server."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
     server_id: str = Field(..., description="Unique server identifier (e.g. chembl)")
     endpoint: str = Field("", description="MCP endpoint URL; required for http/streamable-http mode")
     mode: str = Field("http", description="Transport mode: http | streamable-http | stdio")
@@ -1290,10 +1457,15 @@ class MCPServerDiscoverRequest(BaseModel):
         None,
         description="HTTP path on the container endpoint (default /mcp)",
     )
-    # stdio — local command
-    command: Optional[str] = Field(None, description="Local command to run as stdio MCP server")
-    command_args: Optional[List[str]] = Field(None, description="Arguments for the local command")
-    command_env: Optional[Dict[str, str]] = Field(None, description="Environment variables for the local command")
+    command: Optional[str] = Field(
+        None, description="Legacy stdio command. Use an HTTP endpoint or a Docker image."
+    )
+    command_args: Optional[List[str]] = Field(
+        None, description="Arguments from legacy stdio settings"
+    )
+    command_env: Optional[Dict[str, str]] = Field(
+        None, description="Environment from legacy stdio settings"
+    )
 
 
 class MCPDiscoveredTool(BaseModel):
@@ -1302,6 +1474,7 @@ class MCPDiscoveredTool(BaseModel):
     description: str = ""
     tool_schema: Optional[Dict[str, Any]] = Field(None, alias="schema")
     mcp_server: str
+    annotations: Optional[Dict[str, bool]] = None
 
     model_config = {"populate_by_name": True}
 
@@ -1326,6 +1499,15 @@ class MCPServerHealthItem(BaseModel):
     # Same stable key as discovery dedupe — UI merge must not collapse by server_id alone.
     runtime_key: str = ""
     tools_count: Optional[int] = None
+    missing_tools: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Tools the server lists that have no registration, enabled or disabled, in the "
+            "caller's tenant or __system__; filled only on the ok row of the runtime that the "
+            "server's one entry in the caller's own mcp.json describes, and only when saving "
+            "that entry keeps the row's mode, so never for an image server over HTTP"
+        ),
+    )
     message: str = ""
     duration_ms: Optional[float] = None
 
@@ -1390,6 +1572,8 @@ class McpServerConnectionUpdate(BaseModel):
     endpoint: Optional[str] = None
     mode: Optional[str] = None
     timeout_seconds: Optional[float] = Field(None, ge=1.0)
+    # The largest tools/call request the server accepts; null clears a stored limit.
+    max_request_bytes: Optional[int] = Field(None, ge=1)
     headers: Optional[List[MCPHeaderPair]] = None
     auth: Optional[A2AAuthConfig] = None
 
@@ -1437,7 +1621,11 @@ class RunAgentConfigOverride(BaseModel):
 
 class RunConfigurationCreate(BaseModel):
     """Request body for creating a new run configuration."""
-    id: str = Field(..., alias="_id", description="Unique run configuration identifier")
+    id: Optional[str] = Field(
+        None,
+        alias="_id",
+        description="Optional client id; ignored for tenant creates (server mints storage key)",
+    )
     name: str = Field(..., description="Human-readable run configuration name")
     description: str = Field("", description="Legacy description; kept for compatibility")
     short_description: Optional[str] = Field(None, max_length=SHORT_DESCRIPTION_MAX_LEN)
@@ -1465,7 +1653,13 @@ class RunConfigurationCreate(BaseModel):
 
 
 class RunConfigurationUpdate(BaseModel):
-    """Request body for updating an existing run configuration (partial)."""
+    """Request body for updating an existing run configuration (partial).
+
+    Scalar fields are partial (omit = unchanged). Nested maps differ:
+    ``agent_configs`` is a full snapshot when present (``{}`` clears; omitted
+    agents are removed — UI Remove-agent). ``models`` / ``plugins`` /
+    ``metadata`` deep-merge into the existing map (same as POST same-name).
+    """
     name: Optional[str] = None
     description: Optional[str] = None
     short_description: Optional[str] = Field(None, max_length=SHORT_DESCRIPTION_MAX_LEN)
@@ -1476,6 +1670,17 @@ class RunConfigurationUpdate(BaseModel):
     is_default: Optional[bool] = None
     approval_mode: Optional[Literal["human", "auto"]] = None
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("is_default", mode="before")
+    @classmethod
+    def reject_null_is_default(cls, value):
+        # Explicit null is $set into Mongo, then fails the response schema
+        # (is_default: bool). Omit the field to leave unchanged.
+        if value is None:
+            raise ValueError(
+                "is_default cannot be null; omit it to leave the setting unchanged"
+            )
+        return value
 
 
 class RunConfigurationResponse(BaseModel):
@@ -1492,6 +1697,13 @@ class RunConfigurationResponse(BaseModel):
     is_default: bool = False
     approval_mode: Optional[Literal["human", "auto"]] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    identity_locked: bool = Field(
+        False,
+        description=(
+            "True when name is the shadowing identity (system template or tenant "
+            "override of the same name) and must not rename; use Clone/+ New"
+        ),
+    )
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     model_config = ConfigDict(populate_by_name=True)

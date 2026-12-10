@@ -21,7 +21,7 @@ from tools.mcp_package_storage import (
 )
 from storage.mcp_wizard_storage import (
     delete_built_image,
-    delete_package,
+    delete_package_if_reservation,
     get_package,
     list_built_images,
 )
@@ -185,6 +185,18 @@ async def cleanup_after_image_delete(
         )
         return CleanupResult()
     package = await get_package(storage, tenant_id, server_id)
+    deleted_uid = str(deleted_upload_id or "").strip()
+    package_uid = str((package or {}).get("upload_id") or "").strip()
+    if package and deleted_uid and package_uid and package_uid != deleted_uid:
+        logger.info(
+            "[MCP_CLEANUP] tenant=%s server=%s trigger=image_deleted "
+            "skipped_package deleted_upload=%s package_upload=%s",
+            tenant_id,
+            server_id,
+            deleted_uid,
+            package_uid,
+        )
+        return CleanupResult()
     reservation_id = package_deletion_reservation_id or (uuid.uuid4().hex if package else None)
     owns_reservation = bool(package and not package_deletion_reservation_id)
     if package and owns_reservation and not await claim_mcp_package_deletion(
@@ -202,9 +214,15 @@ async def cleanup_after_image_delete(
     deleted = False
     cleaned = False
     try:
-        deleted = await delete_package(storage, tenant_id, server_id)
+        if reservation_id:
+            deleted = await delete_package_if_reservation(
+                storage,
+                tenant_id,
+                server_id,
+                reservation_id=reservation_id,
+            )
         path = str((package or {}).get("extract_path") or "").strip()
-        if path and extract_cleanup:
+        if deleted and path and extract_cleanup:
             await _call_cleanup(extract_cleanup, path)
             cleaned = True
     finally:
@@ -320,10 +338,18 @@ async def cleanup_server_wizard_state(
             if await delete_built_image(storage, image_id):
                 deleted_image_ids.add(image_id)
         await heartbeat.assert_healthy()
-        deleted_package = await delete_package(storage, tenant_id, server_id)
+        deleted_package = bool(
+            reservation_id
+            and await delete_package_if_reservation(
+                storage,
+                tenant_id,
+                server_id,
+                reservation_id=reservation_id,
+            )
+        )
         path = str((package or {}).get("extract_path") or "").strip()
         cleaned = False
-        if path and extract_cleanup:
+        if deleted_package and path and extract_cleanup:
             await heartbeat.assert_healthy()
             await _call_cleanup(extract_cleanup, path)
             cleaned = True

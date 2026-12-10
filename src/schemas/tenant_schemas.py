@@ -7,7 +7,7 @@ Covers: tenant CRUD, tenant_settings CRUD.
 from datetime import datetime
 import re
 from typing import Optional, List, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 _TENANT_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 
@@ -65,20 +65,26 @@ class TenantResponse(BaseModel):
 # Tenant Settings (per-tenant LLM keys, billing, limits)
 # ---------------------------------------------------------------------------
 
+class AssistantModel(BaseModel):
+    model_config = {"extra": "forbid"}
+    connection_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    model_id: str = Field(pattern=r"^[^/\s]+/[^/\s]+$", max_length=256)
+
+
 class TenantSettingsUpdate(BaseModel):
     """PUT /api/tenants/{tenant_id}/settings — tenant_admin or root."""
-    llm_provider: Optional[str] = Field(None, description="bifrost | openai")
-    bifrost_vk: Optional[str] = Field(None, description="Per-tenant Bifrost virtual key")
-    openai_api_key: Optional[str] = Field(None, description="Direct OpenAI API key")
-    bifrost_url: Optional[str] = Field(None, description="Override Bifrost URL (or use global)")
-    bifrost_provider: Optional[str] = Field(None, description="Provider prefix (e.g. openrouter)")
-    fallback_models: Optional[List[str]] = Field(None, description="Per-tenant fallback models")
+    model_config = {"extra": "forbid"}
+
     default_model: Optional[str] = Field(None, description="Tenant default model")
+    assistant_model: Optional[AssistantModel] = None
+    assistant_enabled: StrictBool = False
     plugins: Optional[dict[str, dict]] = Field(
         None,
         description="Per-plugin tenant defaults: plugin name -> settings (tenant level of the agent > run > tenant chain, ADR-0004)",
     )
-    max_concurrent_projects: Optional[int] = Field(None, description="Resource limit")
+    max_concurrent_projects: Optional[int] = Field(
+        None, strict=True, ge=1, description="Concurrent active projects; null is unlimited"
+    )
     mcp_call_timeout_max_seconds: Optional[int] = Field(
         None,
         ge=1,
@@ -91,21 +97,16 @@ class TenantSettingsUpdate(BaseModel):
         None,
         ge=1,
         description=(
-            "Per-tenant byte threshold above which tool results and file artifacts "
-            "spill to object storage instead of inlining; absence means the "
+            "Per-tenant byte threshold above which a tool result reaches the agent as a "
+            "preview of its full content, kept in a sandbox file or in object storage, "
+            "and a file artifact spills to object storage; absence means the "
             "ARCHIVE_SPILL_THRESHOLD_BYTES env value or the built-in default"
         ),
     )
-
-    @field_validator("bifrost_vk", "openai_api_key")
-    @classmethod
-    def reject_masked_secret_values(cls, value: Optional[str]) -> Optional[str]:
-        """Block round-trip writes of masked secrets (e.g. sk-l***CDEF)."""
-        if isinstance(value, str) and "***" in value:
-            raise ValueError(
-                "Looks like a masked value; send the real secret or omit the field"
-            )
-        return value
+    fallback_models: Optional[List[str]] = Field(
+        None,
+        description="Fallback models for the system LLM connection when no tenant connection exists",
+    )
 
 
 class TenantMcpExportKeyInSettings(BaseModel):
@@ -123,14 +124,10 @@ class TenantMcpExportKeyInSettings(BaseModel):
 class TenantSettingsResponse(BaseModel):
     """GET /api/tenants/{tenant_id}/settings — sensitive fields masked."""
     id: str = Field(..., validation_alias="_id")
-    llm_provider: Optional[str] = None
-    bifrost_vk: Optional[str] = Field(None, description="Masked in response")
-    openai_api_key: Optional[str] = Field(None, description="Masked in response")
-    bifrost_url: Optional[str] = None
-    bifrost_provider: Optional[str] = None
-    fallback_models: List[str] = []
     default_model: Optional[str] = None
-    max_concurrent_projects: Optional[int] = None
+    assistant_model: Optional[AssistantModel] = None
+    assistant_enabled: bool = False
+    max_concurrent_projects: Optional[int] = Field(5, strict=True, ge=1)
     spill_threshold_bytes: Optional[int] = None
     mcp_call_timeout_max_seconds: int = Field(
         DEFAULT_MCP_CALL_TIMEOUT_MAX_SECONDS,
@@ -140,6 +137,7 @@ class TenantSettingsResponse(BaseModel):
         ),
     )
     plugins: Optional[dict[str, dict]] = None
+    fallback_models: Optional[List[str]] = None
     mcp_export_api_keys: List[TenantMcpExportKeyInSettings] = Field(
         default_factory=list,
         description="Tenant MCP export keys (key_hash masked)",

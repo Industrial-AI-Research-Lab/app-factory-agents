@@ -4,7 +4,7 @@ from copy import deepcopy
 import asyncio
 import logging
 
-from context.shared_context import SharedContext
+from context.shared_context import PROJECT_MODEL_OVERRIDES, SharedContext
 from orchestration.checkpoints import resolve_client
 from storage.checkpoint_store import CheckpointStore
 from storage.checkpoint_restore_store import CheckpointRestoreStore, RestoreError
@@ -63,6 +63,7 @@ async def recover_restore(orch, project_id, op):
             raise RestoreError(
                 "checkpoint_registration_pending", 502, op["run_id"]
             ) from exc
+    await orch.storage.set_active_run(project_id, op["run_id"])
     # Each ready recovery constructs from the immutable platform inputs. Context
     # storage is project-scoped; it is not a historical scientific snapshot.
     project_doc = await orch.storage.load_project(project_id)
@@ -81,22 +82,14 @@ async def recover_restore(orch, project_id, op):
     for name in (
         "_ephemeral_api_key",
         "_ephemeral_fallback_models",
-        "_model_override",
-        "_force_model_override",
-        "_reasoning_effort_override",
-        "_temperature_override",
+        *(attribute for _, attribute in PROJECT_MODEL_OVERRIDES),
         "_tenant_id",
     ):
         if old_sc is not None and hasattr(old_sc, name):
             setattr(sc, name, getattr(old_sc, name))
     sc._tenant_id = binding["tenant_id"]
     runtime = inputs.get("runtime") or {}
-    for field, attribute in (
-        ("model_id", "_model_override"),
-        ("force_model", "_force_model_override"),
-        ("reasoning_effort", "_reasoning_effort_override"),
-        ("temperature", "_temperature_override"),
-    ):
+    for field, attribute in PROJECT_MODEL_OVERRIDES:
         if runtime.get(field) is not None:
             setattr(sc, attribute, runtime[field])
     project = {
@@ -115,12 +108,13 @@ async def recover_restore(orch, project_id, op):
         project[
             "resolved_agent_pool"
         ] = await orch.projects._resolve_agent_pool_for_project(
-            orch.agent_pool, binding["tenant_id"]
+            orch.agent_pool, binding["tenant_id"], project=project
         )
     orch.active_projects[project_id] = project
     orch._reinstate_runtime(project_id, sc)
+    if hasattr(orch.projects, "_restore_effective_agent_model_params"):
+        await orch.projects._restore_effective_agent_model_params(project_id)
     await sc._sync_to_db()
-    await orch.storage.set_active_run(project_id, op["run_id"])
     await orch.storage.db.projects.update_one(
         {"project_id": project_id},
         {
@@ -148,7 +142,7 @@ async def recover_restore(orch, project_id, op):
                 op["run_id"],
                 type(exc).__name__,
             )
-        await orch.workflow_engine.execute(
+        await orch._execute_workflow(
             project_id, binding["workflow_def"], start_node_id=binding["node_id"]
         )
 

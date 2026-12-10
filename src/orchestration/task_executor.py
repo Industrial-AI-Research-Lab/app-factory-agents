@@ -61,7 +61,9 @@ class TaskExecutor:
         ):
             return self._trace_attempt_number(task)
         try:
-            claimed = await self.storage.claim_task_attempt(run_id, task_id, agent_id)
+            claimed = await self.storage.claim_task_attempt(
+                run_id, task_id, agent_id, node_id=task.get(TaskSchema.WORKFLOW_NODE_ID)
+            )
         except Exception as exc:
             logger.warning(
                 "[ATTEMPT] run_id=%s task_id=%s agent_id=%s status=claim_failed error=%s",

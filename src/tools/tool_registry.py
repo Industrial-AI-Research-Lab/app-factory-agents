@@ -174,17 +174,9 @@ class ToolRegistry:
 
     @staticmethod
     def _tool_matches_tenant(tool: Dict, tenant_id: Optional[str]) -> bool:
-        # Workspace builtins (create, read, …) are global for every project tenant.
-        if tool.get("source") != "mcp_server":
-            return True
-        if not tenant_id:
-            return False
-        doc_tenant = str(tool.get("tenant_id") or "__root__")
-        # Shared platform offering (ADR-0013): visible to every tenant, same rule
-        # as dispatch. Selection ranking still prefers the tenant's own fork.
-        if doc_tenant == "__system__":
-            return True
-        return doc_tenant == str(tenant_id)
+        from config.tool_configuration_schema import tool_doc_visible_for_tenant
+
+        return tool_doc_visible_for_tenant(tool, tenant_id)
 
     @staticmethod
     def _tool_allowed_keys(tool: Dict) -> set[str]:
@@ -239,16 +231,20 @@ class ToolRegistry:
             select_effective_tool_docs_for_allow,
         )
 
-        visible = [t for t in self.tools if self._tool_matches_tenant(t, tenant_id)]
         selected_docs = drop_disabled_effective_docs(
             select_effective_tool_docs_for_allow(
-                [self._registry_tool_as_doc(tool) for tool in visible],
+                [self._registry_tool_as_doc(tool) for tool in self.tools],
                 allow,
                 tenant_id=tenant_id,
             )
         )
         selected_ids = {str(doc.get("_id") or "") for doc in selected_docs}
-        return [tool for tool in visible if str(tool.get("tool_id") or "") in selected_ids]
+        return [
+            tool
+            for tool in self.tools
+            if str(tool.get("tool_id") or "") in selected_ids
+            and self._tool_matches_tenant(tool, tenant_id)
+        ]
 
     def get_schemas_for_agent(
         self,

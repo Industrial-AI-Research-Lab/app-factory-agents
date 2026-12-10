@@ -15,35 +15,40 @@ import json
 import logging
 import math
 import time
-from copy import deepcopy
 from numbers import Real
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from llm.agent_model_params import DEFAULT_AGENT_MODEL
+from llm.errors import StructuredOutputRejectedError
+from .agent_clone import clone_agent_for_task
 from .base import BaseAgent, AgentType
-from .followup_scope import bind_tool_constraints, call_matches_scope
+from .followup_scope import (
+    bind_tool_constraints,
+    scoped_tool_payload,
+    hide_bound_arguments,
+    without_bound,
+)
 from .tool_dispatcher import AgentToolDispatcher
 from .streaming_agent_runner import StreamingAgentRunner
 from .simple_agent_runner import SimpleAgentRunner
 from .tool_failure_budget import ToolFailureLimitExceeded
 from storage.tool_value_store import ValueReferenceError
-from .output_repair import (
-    announce_output_repair,
-    output_rejection_message,
-    output_repair_budget,
-    output_repairable,
-)
+from .output_schema_check import check_output_schema
+from .exact_tool_runtimes import create_exact_tool_runtime
+from .file_references import with_file_reference_hint
+from .output_repair import announce_output_repair, output_repair_budget
 from .run_rehydration import build_resume_input_items, load_attempt_pairs
 from .terminal_contract import (
     apply_terminal_gate,
+    extract_task_report,
+    tool_events_from_journal_pairs,
     tool_events_from_simple_runner,
     tool_events_from_streaming_runner,
 )
+from .vision_tool_result import journal_safe_tool_result
 from schemas import ResultSchema, TaskSchema, TaskStatus
 from orchestration.workflow_task_lifecycle import (
-    EXTERNAL_TOOL_OUTCOME_UNKNOWN,
     SESSION_UNAVAILABLE_STOP,
-    ExternalToolOutcomeUnknownError,
     SessionUnavailableStopError,
 )
 from tools.agent_allowed_tools import (
@@ -57,7 +62,7 @@ from tools.archive_tools import (
     archive_tool_schemas,
 )
 from tools.attachment_tools import attachment_tool_schemas, project_has_attachments
-from tools.followup_limits import MAX_CARD_ROWS
+from tools.sandbox_attachment_upload import TOOL_ID as SANDBOX_ATTACHMENT_UPLOAD_ID
 from tools.tenant_artifact_tools import tenant_artifact_tool_schemas, tenant_has_artifacts
 from config.configuration_resolution import agent_display_name_from_doc, agent_wire_name_from_doc
 from tools.prompt_tool_catalog import (
@@ -76,14 +81,17 @@ from .delegation_targets import (
     resolve_project_delegation_targets,
 )
 from utils.llm_json import LlmJsonParseError, parse_llm_json_object
+from utils.phase_output_contract import (
+    PhaseOutputSchemaError,
+    parse_and_validate_phase_output,
+    validate_phase_output_schema,
+)
+from utils.schema_property_path import schema_declares_property_path
 
 logger = logging.getLogger(__name__)
+_OUTPUT_UNSET = object()
 
-_RUNNER_STOPS = (
-    SessionUnavailableStopError,
-    ExternalToolOutcomeUnknownError,
-    ToolFailureLimitExceeded,
-)
+_RUNNER_STOPS = (SessionUnavailableStopError, ToolFailureLimitExceeded)
 
 
 class GenericAgent(BaseAgent):
@@ -192,9 +200,22 @@ class GenericAgent(BaseAgent):
     async def execute_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
         self.current_task = task
         self._exact_tool_runtime = None
+        try:
+            return await self._execute_task(task)
+        finally:
+            self._exact_tool_runtime = None
+
+    async def _execute_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
         self.ensure_not_cancelled("execute_task")
         description = task.get("description", "")
 
+        if TaskSchema.is_format_only(task):
+            logger.info(
+                "[PHASE] agent=%s task_id=%s mode=format_only",
+                self.agent_id,
+                TaskSchema.get_id(task),
+            )
+            return await self._execute_simple(task, description)
         if self._effective_allowed_tools:
             return await self._execute_with_tools(task, description)
         # F4: tool-less agents (requirements/planner/QA/…) still need attachment_*
@@ -213,8 +234,26 @@ class GenericAgent(BaseAgent):
         Prefers the in-memory tool_registry; falls back to a direct DB read.
         Returns [] when neither is available or the allow-list is empty.
         """
-        allow = list(allowed_tool_ids or []) or None
+        from config.tool_configuration_schema import remap_legacy_builtin_allow_list
+        from tools.agent_allowed_tools import apply_legacy_builtin_allow_remap
+
+        apply_legacy_builtin_allow_remap(self)
         tenant_id = self.shared_context.tenant_id if self.shared_context else None
+        docs: List[Dict] = []
+        if self.tool_registry is not None:
+            as_doc = getattr(self.tool_registry, "_registry_tool_as_doc", None)
+            for tool in getattr(self.tool_registry, "tools", None) or []:
+                if not isinstance(tool, dict):
+                    continue
+                docs.append(as_doc(tool) if callable(as_doc) else tool)
+        if allowed_tool_ids is not None:
+            allow = remap_legacy_builtin_allow_list(
+                list(allowed_tool_ids),
+                tenant_id=tenant_id or (self.config or {}).get("tenant_id"),
+                docs=docs,
+            )
+        else:
+            allow = list(self._effective_allowed_tools or [])
         if self.tool_registry and hasattr(self.tool_registry, "get_schemas_for_agent") and self.tool_registry.tools:
             tools = self.tool_registry.get_schemas_for_agent(
                 self.agent_id,
@@ -249,13 +288,16 @@ class GenericAgent(BaseAgent):
         requires bash/read in the effective allowlist. Kept append-only so a
         tool-less agent can still run with attachment_* alone.
         """
+        names = {(tool.get("function") or {}).get("name") for tool in tools}
+        if names & {"bash", "create", "edit"} and SANDBOX_ATTACHMENT_UPLOAD_ID not in names:
+            tools = tools + await self._fetch_registry_tool_schemas([SANDBOX_ATTACHMENT_UPLOAD_ID])
         if await self._archive_refs_present():
             tools = tools + self._archive_tool_schemas()
         if await self._attachments_present():
             tools = tools + attachment_tool_schemas()
         if await self._tenant_artifacts_present():
             tools = tools + tenant_artifact_tool_schemas()
-        return tools
+        return with_file_reference_hint(tools)
 
     async def _execute_with_tools(self, task: Dict[str, Any], description: str) -> Dict[str, Any]:
         self.ensure_not_cancelled("execute_with_tools")
@@ -274,9 +316,7 @@ class GenericAgent(BaseAgent):
 
         self._exact_tool_runtime = None
         if self.config.get("exact_tool_values") is True:
-            from agents.exact_tool_runtime import ExactToolRuntime
-
-            self._exact_tool_runtime = ExactToolRuntime(self, tools)
+            self._exact_tool_runtime = create_exact_tool_runtime(self, tools)
             tools = self._exact_tool_runtime.tools
 
         if not tools:
@@ -381,7 +421,10 @@ class GenericAgent(BaseAgent):
         if refs is None or not project_id or not run_id:
             return False
         try:
-            doc = await refs.find_one({"project_id": project_id, "run_id": run_id}, {"_id": 1})
+            doc = await refs.find_one(
+                {"project_id": project_id, "run_id": run_id, "agent_tools": {"$ne": False}},
+                {"_id": 1},
+            )
             return doc is not None
         except Exception as exc:
             logger.warning("[AGENT] %s archive-ref presence check failed: %s", self.agent_id, exc)
@@ -414,7 +457,10 @@ class GenericAgent(BaseAgent):
     async def _load_resume_pairs(
         self, task: Dict[str, Any]
     ) -> Optional[List[Dict[str, Any]]]:
-        """Capped attempts require readable journal history before resuming."""
+        """Journaled pairs a resumed streaming task continues from; None when the
+        task is not resumed, the agent does not stream (the simple runner cannot
+        seed pairs) or the journal is unreachable, unreadable or empty for the
+        task. With ``max_tool_failures`` an unreachable or unreadable journal raises."""
         if not task.get("resume_from_journal") or not self.use_streaming:
             return None
         sc = self.shared_context
@@ -454,6 +500,15 @@ class GenericAgent(BaseAgent):
                 self.agent_id, task_id,
             )
         return pairs
+
+    async def _mcp_server_for_tool(self, tool_name: str) -> Optional[str]:
+        if self.mcp_executor is None:
+            return None
+        project_id = self.shared_context.project_id if self.shared_context else None
+        cfg = await self.mcp_executor.external_tool_config(tool_name, project_id)
+        if not cfg:
+            return None
+        return str(cfg.get("mcp_server") or "").strip() or None
 
     async def _run_streaming(
         self, task: Dict[str, Any], user_content: str,
@@ -526,10 +581,13 @@ class GenericAgent(BaseAgent):
             stream_round_timeout_seconds=StreamingAgentRunner.stream_round_timeout_from_env(),
             plugin_host=plugin_host,
             max_tool_failures=task.get("max_tool_failures"),
+            mcp_server_for=self._mcp_server_for_tool,
             **self._capture_kwargs_for_runner(),
         )
 
-        dispatcher.on_archive_ref = self._archive_attach_hook(runner)
+        dispatcher.tool_schemas = tools
+        dispatcher.on_archive_ref = self._archive_attach_hook(runner, dispatcher)
+        dispatcher.results_journaled = True
 
         api_key_override = getattr(self.shared_context, "_ephemeral_api_key", None) if self.shared_context else None
         fallback_models_override = getattr(self.shared_context, "_ephemeral_fallback_models", None) if self.shared_context else None
@@ -550,10 +608,31 @@ class GenericAgent(BaseAgent):
         except _RUNNER_STOPS as exc:
             return self._runner_stop_result(task, exc)
 
+        gated, failure = await self._phase_final(
+            task,
+            rr,
+            tool_events_from_streaming_runner(rr),
+            f"Completed via StreamingAgentRunner ({len(rr.thinking_blocks)} thinking, {len(rr.tool_calls)} tools)",
+            effective_system_prompt,
+            user_content,
+            # rr holds only the calls made since a restart; the gate judges the whole
+            # attempt, journaled calls first, as it would have without the restart.
+            journal_events=tool_events_from_journal_pairs(resume_pairs),
+        )
+        if failure is not None:
+            return failure
+
+        attempt_events = (
+            tool_events_from_journal_pairs(resume_pairs)
+            + tool_events_from_streaming_runner(rr)
+        )
+
         def gate(rr):
+            attempt_events.extend(tool_events_from_streaming_runner(rr))
             return self._gated_final(
+                task,
                 rr,
-                tool_events_from_streaming_runner(rr),
+                attempt_events,
                 f"Completed via StreamingAgentRunner ({len(rr.thinking_blocks)} thinking, {len(rr.tool_calls)} tools)",
             )
 
@@ -566,9 +645,9 @@ class GenericAgent(BaseAgent):
             api_key_override=api_key_override,
             fallback_models_override=fallback_models_override,
         )
-        return await self._finish_run(task, gate(rr), repair)
+        return await self._finish_run(task, gated, repair)
 
-    def _gated_final(self, rr, tool_events: list, reasoning: str) -> tuple:
+    def _gated_final(self, task, rr, tool_events: list, reasoning: str) -> tuple:
         final = (rr.content or "").strip()
         parsed = self._try_parse_json(final) if final else None
         result = apply_terminal_gate(
@@ -579,12 +658,108 @@ class GenericAgent(BaseAgent):
             tool_events=tool_events,
             reasoning=reasoning,
             final_envelope=True,
+            inspect_task_report=self._gate_inspects_task_report(task, parsed),
         )
         return final, parsed, result
 
+    def _gate_inspects_task_report(self, task: Dict[str, Any], parsed: Any) -> bool:
+        # A missing or unwalkable schema declares no task_report, so the report
+        # is inspected; an exact agent's broken schema is reported by
+        # check_output_schema after its references resolve.
+        try:
+            validate_phase_output_schema(task.get(TaskSchema.OUTPUT_SCHEMA))
+        except PhaseOutputSchemaError:
+            return True
+        return self._should_inspect_task_report(task, True, parsed)
+
+    def _checks_schema_before_save(self, task: Dict[str, Any]) -> bool:
+        # Exact-runtime outputs carry references that resolve only in
+        # _maybe_save_output, so their schema check runs there instead.
+        return (
+            task.get(TaskSchema.OUTPUT_SCHEMA) is not None
+            and getattr(self, "_exact_tool_runtime", None) is None
+        )
+
+    async def _phase_final(
+        self,
+        task: Dict[str, Any],
+        rr,
+        tool_events: list,
+        reasoning: str,
+        system_prompt: str,
+        user_content: str,
+        journal_events: list | None = None,
+    ) -> tuple:
+        """Returns ((final, parsed, result, payload), failure); a failure ends
+        the phase before any chat message or context write."""
+        gate_events = (journal_events or []) + tool_events
+        if not self._checks_schema_before_save(task):
+            final, parsed, result = self._gated_final(task, rr, gate_events, reasoning)
+            return (final, parsed, result, _OUTPUT_UNSET), None
+        final = (rr.content or "").strip()
+        stop_reason = getattr(rr, "stop_reason", None)
+        provider_err = (getattr(rr, "error", None) or "").strip() or None
+        collected_output = final
+        source_payload, source_failure = self._validate_phase_output(task, final, None)
+        source_valid = source_failure is None
+        if not source_valid:
+            collected_output = self._phase_collected_output(final, tool_events)
+        gate_text = final or (
+            collected_output
+            if any(event.get("result") is not None for event in tool_events)
+            else ""
+        )
+        collected_result = apply_terminal_gate(
+            final_text=gate_text,
+            parsed_output=self._try_parse_json(final) if final else None,
+            stop_reason=stop_reason,
+            provider_error=provider_err,
+            tool_events=gate_events,
+            reasoning=reasoning,
+            final_envelope=True,
+            inspect_task_report=self._should_inspect_task_report(
+                task, source_valid, source_payload
+            ),
+        )
+        if not ResultSchema.is_completed(collected_result):
+            return None, collected_result
+        if not source_valid:
+            (
+                final,
+                finalization_failure,
+                stop_reason,
+            ) = await self._finalize_phase_output(
+                task, system_prompt, user_content, collected_output
+            )
+            if finalization_failure is not None:
+                return None, finalization_failure
+        parsed = self._try_parse_json(final) if final else None
+        if source_valid:
+            payload, contract_failure = source_payload, None
+        else:
+            payload, contract_failure = self._validate_phase_output(
+                task,
+                final,
+                parsed if parsed is not None else {"final_output": final},
+                retry_source_output=collected_output,
+            )
+        result = apply_terminal_gate(
+            final_text=final,
+            parsed_output=None if contract_failure is not None else parsed,
+            stop_reason=stop_reason,
+            provider_error=provider_err,
+            tool_events=gate_events,
+            reasoning=reasoning,
+            final_envelope=True,
+            inspect_task_report=self._should_inspect_task_report(
+                task, contract_failure is None, payload
+            ),
+        )
+        if ResultSchema.is_completed(result) and contract_failure is not None:
+            return None, contract_failure
+        return (final, parsed, result, payload), None
+
     def _repair_turns(self, task, runner, rr, gate, location, **run_kwargs):
-        """Each call continues the runner session with one user message and
-        returns the gated (final, parsed, result) of that turn."""
         session = {"previous": rr}
 
         async def turn(message: str) -> tuple:
@@ -600,18 +775,23 @@ class GenericAgent(BaseAgent):
         return turn
 
     async def _finish_run(self, task: dict, gated: tuple, repair) -> dict:
-        final, parsed, result = gated
-        exact = getattr(self, "_exact_tool_runtime", None) is not None
-        if not exact:
-            await self._save_conversation_message(task, final)
+        final, parsed, result, payload = gated
         if ResultSchema.is_completed(result):
-            return await self._completed_output(task, final, parsed, result, repair)
-        if exact:
-            await self._save_conversation_message(task, final)
+            return await self._completed_output(
+                task, final, parsed, result, repair, payload=payload
+            )
+        await self._save_conversation_message(task, final)
         return result
 
     async def _completed_output(
-        self, task: dict, final: str, parsed: Any, result: dict, repair=None
+        self,
+        task: dict,
+        final: str,
+        parsed: Any,
+        result: dict,
+        repair=None,
+        *,
+        payload: Any = _OUTPUT_UNSET,
     ) -> dict:
         runtime = getattr(self, "_exact_tool_runtime", None)
         exact = runtime is not None
@@ -619,14 +799,16 @@ class GenericAgent(BaseAgent):
         attempt = 0
         failure = None
         while True:
-            output = parsed if parsed is not None else {"final_output": final}
+            if payload is not _OUTPUT_UNSET:
+                output = payload
+            else:
+                output = parsed if final else {"final_output": final}
             try:
                 output = await self._maybe_save_output(output, task)
                 break
             except ValueReferenceError as exc:
-                if attempt >= budget or not output_repairable(exc):
-                    failure = self._output_reference_failure(task, exc)
-                    break
+                if attempt >= budget or not runtime.repairable(exc):
+                    return self._output_reference_failure(task, exc)
                 attempt += 1
                 logger.warning(
                     "[SAVE_OUTPUT] project_id=%s agent=%s task_id=%s code=%s path=%s "
@@ -640,20 +822,25 @@ class GenericAgent(BaseAgent):
                     budget,
                 )
                 await announce_output_repair(self, task, exc, attempt)
-                message = await output_rejection_message(runtime, exc)
+                message = await runtime.rejection_message(exc)
                 final, parsed, result = await repair(message)
+                payload = _OUTPUT_UNSET
                 if not ResultSchema.is_completed(result):
                     failure = result
                     break
-        if exact:
+        if exact and failure is None:
             # Chat cards read this message, so it carries the resolved output
             # rather than the references the model wrote.
-            if failure is None:
-                final = json.dumps(output, ensure_ascii=False)
-            await self._save_conversation_message(task, final)
+            final = json.dumps(output, ensure_ascii=False)
+        # Restart recovery takes the assistant message of an ungated phase as
+        # its completion marker, so it lands only after the context write.
+        await self._save_conversation_message(task, final)
         if failure is not None:
             return failure
-        return {**result, ResultSchema.OUTPUT: {"final_output": final}}
+        completed = {**result, ResultSchema.OUTPUT: {"final_output": final}}
+        if task.get(TaskSchema.OUTPUT_SCHEMA) is not None:
+            completed[ResultSchema.DOMAIN_OUTPUT] = output
+        return completed
 
     def _output_reference_failure(self, task: dict, exc: ValueReferenceError) -> dict:
         logger.warning(
@@ -672,19 +859,12 @@ class GenericAgent(BaseAgent):
     def _runner_stop_result(self, task: dict, exc: Exception) -> dict:
         if isinstance(exc, ToolFailureLimitExceeded):
             return self._tool_failure_result(task, exc)
-        if isinstance(exc, SessionUnavailableStopError):
-            reason, error_type = SESSION_UNAVAILABLE_STOP, "session_unavailable"
-        else:
-            reason, error_type = (
-                EXTERNAL_TOOL_OUTCOME_UNKNOWN,
-                "external_tool_outcome_unknown",
-            )
         return ResultSchema.create(
             status=TaskStatus.FAILED,
             output=None,
-            reasoning=reason,
-            error=reason,
-            error_type=error_type,
+            reasoning=SESSION_UNAVAILABLE_STOP,
+            error=SESSION_UNAVAILABLE_STOP,
+            error_type="session_unavailable",
             tool_name=exc.tool_name,
             tool_call_id=exc.call_id,
         )
@@ -711,7 +891,7 @@ class GenericAgent(BaseAgent):
             include_fetch=agent_can_archive_fetch(self._effective_allowed_tools),
         )
 
-    def _archive_attach_hook(self, runner):
+    def _archive_attach_hook(self, runner, dispatcher=None):
         """First spill of the run: make the retrieval tools callable from the
         NEXT round (both runners re-read their ``tools`` list per request).
         Idempotent — later spills find the schemas already spliced. Wired on
@@ -726,6 +906,8 @@ class GenericAgent(BaseAgent):
             }
             if present.isdisjoint(ARCHIVE_TOOL_IDS):
                 runner.tools.extend(self._archive_tool_schemas())
+            if dispatcher is not None:
+                dispatcher.tool_schemas = runner.tools
 
         return _attach
 
@@ -745,7 +927,8 @@ class GenericAgent(BaseAgent):
             max_tool_failures=task.get("max_tool_failures"),
             **self._capture_kwargs_for_runner(),
         )
-        dispatcher.on_archive_ref = self._archive_attach_hook(runner)
+        dispatcher.tool_schemas = tools
+        dispatcher.on_archive_ref = self._archive_attach_hook(runner, dispatcher)
 
         messages = [
             {"role": "system", "content": effective_system_prompt},
@@ -756,15 +939,30 @@ class GenericAgent(BaseAgent):
         except _RUNNER_STOPS as exc:
             return self._runner_stop_result(task, exc)
 
+        gated, failure = await self._phase_final(
+            task,
+            rr,
+            tool_events_from_simple_runner(rr),
+            "Completed via SimpleAgentRunner",
+            effective_system_prompt,
+            user_content,
+        )
+        if failure is not None:
+            return failure
+
+        attempt_events = tool_events_from_simple_runner(rr)
+
         def gate(rr):
+            attempt_events.extend(tool_events_from_simple_runner(rr))
             return self._gated_final(
+                task,
                 rr,
-                tool_events_from_simple_runner(rr),
+                attempt_events,
                 "Completed via SimpleAgentRunner",
             )
 
         repair = self._repair_turns(task, runner, rr, gate, "simple_runner")
-        return await self._finish_run(task, gate(rr), repair)
+        return await self._finish_run(task, gated, repair)
 
     # Post-run follow-up chat tools that mutate the sandbox / repo. When one
     # runs, the caller must reopen the output approval — the chat changed the
@@ -780,11 +978,34 @@ class GenericAgent(BaseAgent):
         allowed_tool_ids: Optional[List[str]] = None,
         max_steps: int = 12,
         tool_argument_constraints: Optional[Dict[str, Dict[str, Any]]] = None,
+        AppFactory_bound_arguments: Optional[Dict[str, Sequence[str]]] = None,
     ) -> Dict[str, Any]:
         """Explicit constraints bind both advertised schemas and execution;
         omitting them preserves ordinary project follow-up permissions.
+        For an exact agent, ``AppFactory_bound_arguments`` names constrained
+        arguments its bindings fill: they are still enforced but never shown.
         """
-        self._exact_tool_runtime = None
+        # A phase may be running on this same agent object (project["agents"]
+        # serves both): the follow-up runs on a copy so it neither replaces the
+        # phase's exact-values runtime nor files its calls under the phase's task.
+        worker = clone_agent_for_task(self)
+        return await worker._answer_followup(
+            messages,
+            allowed_tool_ids=allowed_tool_ids,
+            max_steps=max_steps,
+            tool_argument_constraints=tool_argument_constraints,
+            AppFactory_bound_arguments=AppFactory_bound_arguments,
+        )
+
+    async def _answer_followup(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        allowed_tool_ids: Optional[List[str]],
+        max_steps: int,
+        tool_argument_constraints: Optional[Dict[str, Dict[str, Any]]],
+        AppFactory_bound_arguments: Optional[Dict[str, Sequence[str]]],
+    ) -> Dict[str, Any]:
         allow = (
             allowed_tool_ids
             if allowed_tool_ids is not None
@@ -792,17 +1013,20 @@ class GenericAgent(BaseAgent):
         )
         tools = await self._fetch_registry_tool_schemas(allow)
         tools = await self._splice_conditional_tools(tools)
+        exact = self.config.get("exact_tool_values") is True
         if tool_argument_constraints is not None:
-            tools = bind_tool_constraints(tools, tool_argument_constraints, allow)
-        if self.config.get("exact_tool_values") is True and tools:
-            from agents.exact_tool_runtime import ExactToolRuntime
-            from tools.value_reference_schema import REFERENCE_INSTRUCTIONS
-
-            self._exact_tool_runtime = ExactToolRuntime(self, tools)
-            tools = self._exact_tool_runtime.tools
-            guidance = REFERENCE_INSTRUCTIONS
+            constraints = tool_argument_constraints
+            if exact:
+                constraints = without_bound(constraints, AppFactory_bound_arguments)
+            tools = bind_tool_constraints(tools, constraints, allow)
+        if exact and tools:
+            self._exact_tool_runtime = create_exact_tool_runtime(self, tools)
+            tools = hide_bound_arguments(self._exact_tool_runtime.tools, AppFactory_bound_arguments)
+            guidance = self._exact_tool_runtime.instructions
             if tool_argument_constraints:
-                selected = await self._exact_tool_runtime.project_context(tool_argument_constraints)
+                selected = await self._exact_tool_runtime.project_context(
+                    without_bound(tool_argument_constraints, AppFactory_bound_arguments)
+                )
                 guidance += "\nSaved tool arguments: " + json.dumps(selected, ensure_ascii=False)
             messages = [*messages, {"role": "system", "content": guidance}]
         allowed_names = {tool["function"]["name"] for tool in tools}
@@ -816,15 +1040,29 @@ class GenericAgent(BaseAgent):
 
         async def _recording_handler(payload: Dict[str, Any]) -> Dict[str, Any]:
             scoped_payload = payload
+            bound = AppFactory_bound_arguments
             if tool_argument_constraints is not None and self._exact_tool_runtime is not None:
                 try:
                     resolved = await self._exact_tool_runtime.prepare(payload.get("tool"), payload.get("args", {}))
                     scoped_payload = {**payload, "args": resolved}
+                    name = payload.get("tool")
+                    # Only disabled optional arguments may be absent from the wire call.
+                    bound = {
+                        name: [
+                            key for key in (bound or {}).get(name, ())
+                            if tool_argument_constraints.get(name, {}).get(key) is None
+                        ]
+                    }
                 except ValueReferenceError as error:
                     return {"status": "error", "error": {"code": error.code, "path": error.path}}
-            if tool_argument_constraints is not None and not call_matches_scope(
-                scoped_payload, tool_argument_constraints, allowed_names
-            ):
+            if tool_argument_constraints is not None:
+                scoped_payload = scoped_tool_payload(
+                    scoped_payload, tool_argument_constraints, allowed_names,
+                    bound,
+                )
+                if self._exact_tool_runtime is None:
+                    payload = scoped_payload
+            if scoped_payload is None:
                 logger.warning(
                     "[POSTRUN_CHAT] agent=%s — tool call rejected by collection scope",
                     self.agent_id,
@@ -841,37 +1079,15 @@ class GenericAgent(BaseAgent):
                 used.append(name)
             result = await base_handler(payload)
             if tool_argument_constraints is not None:
-                recorded_result = result
-                skip_card_item = False
-                is_query = name == "query_collection" or (
-                    isinstance(name, str) and name.endswith("_query_collection")
-                )
-                if self._exact_tool_runtime is not None and is_query:
-                    bounded = deepcopy(result)
-                    if isinstance(bounded, dict):
-                        body = bounded.get("data") if isinstance(bounded.get("data"), dict) else bounded
-                        if isinstance(body, dict):
-                            rows = body.get("rows")
-                            if isinstance(rows, list):
-                                body.setdefault("row_count", len(rows))
-                                body["rows"] = rows[:MAX_CARD_ROWS]
-                            refs = body.get("source_refs")
-                            if isinstance(refs, list):
-                                body["source_refs"] = refs[:MAX_CARD_ROWS]
-                    try:
-                        recorded_result = await self._exact_tool_runtime.references.resolve(bounded)
-                    except ValueReferenceError:
-                        logger.warning(
-                            "[POSTRUN_CHAT] agent=%s tool=%s — query result not resolvable "
-                            "for the card, skipped",
-                            self.agent_id,
-                            name,
-                        )
-                        skip_card_item = True
-                if not skip_card_item:
+                keep, recorded_result = True, result
+                if self._exact_tool_runtime is not None:
+                    keep, recorded_result = (
+                        await self._exact_tool_runtime.followup_card_result(name, result)
+                    )
+                if keep:
                     results.append({
                         "tool": name,
-                        "sql": (scoped_payload.get("args") or {}).get("sql"),
+                        "args": scoped_payload.get("args") or {},
                         "result": recorded_result,
                     })
             return result
@@ -887,30 +1103,19 @@ class GenericAgent(BaseAgent):
             cancellation_token=self.cancellation_token,
             **self._capture_kwargs_for_runner(),
         )
+        dispatcher.tool_schemas = tools
         if tool_argument_constraints is None:
-            dispatcher.on_archive_ref = self._archive_attach_hook(runner)
+            dispatcher.on_archive_ref = self._archive_attach_hook(runner, dispatcher)
         content = ""
         try:
             rr = await runner.run(messages)
             content = (rr.content or "").strip()
             if self._exact_tool_runtime is not None:
-                from agents.exact_value_context import materialize_reference_text
-
-                content = await materialize_reference_text(
-                    self._exact_tool_runtime.store, content
-                )
+                content = await self._exact_tool_runtime.materialize_text(content)
         except SessionUnavailableStopError:
             content = (
                 "The sandbox session is unavailable — restore the environment "
                 "(/recover) then resume the project."
-            )
-        except ExternalToolOutcomeUnknownError:
-            # A write tool may have already mutated the sandbox before an
-            # external call's outcome went unknown (`used` is recorded before
-            # each call), so still report the write, as the task path does.
-            content = (
-                "I attempted changes but a tool's outcome could not be "
-                "confirmed — please review the updated output."
             )
         return {
             "content": content,
@@ -950,11 +1155,12 @@ class GenericAgent(BaseAgent):
             {"role": "user", "content": user_content},
         ]
 
+        model = self._resolve_project_model()
+        response_format = self._phase_output_response_format(task, model)
+
         try:
-            response = await self.call_llm(
-                messages,
-                reasoning_effort=self._resolve_reasoning_effort(self.reasoning_effort),
-                return_details=True,
+            response = await self._call_phase_output(
+                messages, model, response_format
             )
             if isinstance(response, dict):
                 content = response.get("content") or ""
@@ -973,8 +1179,8 @@ class GenericAgent(BaseAgent):
                 reasoning=f"LLM call failed: {e}",
             )
 
-        await self._save_conversation_message(
-            task, content if isinstance(content, str) else json.dumps(output)
+        validated_output, contract_failure = self._validate_phase_output(
+            task, content, output
         )
         result = apply_terminal_gate(
             final_text=content if isinstance(content, str) else "",
@@ -984,14 +1190,203 @@ class GenericAgent(BaseAgent):
             tool_events=[],
             reasoning=f"Completed by {self.display_name}",
             final_envelope=False,
+            inspect_task_report=self._should_inspect_task_report(
+                task, contract_failure is None, validated_output
+            ),
         )
         if ResultSchema.is_completed(result):
-            await self._maybe_save_output(output, task)
+            if contract_failure is not None:
+                return contract_failure
+            output = validated_output
+            if task.get(TaskSchema.OUTPUT_SCHEMA) is not None:
+                result[ResultSchema.DOMAIN_OUTPUT] = output
+            output = await self._maybe_save_output(output, task)
+        await self._save_conversation_message(
+            task, content if isinstance(content, str) else json.dumps(output)
+        )
         return result
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _phase_output_response_format(
+        self, task: Dict[str, Any], model: str
+    ) -> Optional[Dict[str, Any]]:
+        schema = task.get(TaskSchema.OUTPUT_SCHEMA)
+        if not isinstance(schema, dict) or self.llm_client is None:
+            return None
+        formatter = getattr(self.llm_client, "phase_output_response_format", None)
+        return formatter(model, schema) if callable(formatter) else None
+
+    async def _call_phase_output(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        response_format: Optional[Dict[str, Any]],
+    ) -> Any:
+        call_kwargs = {
+            "model": model,
+            "reasoning_effort": self._resolve_reasoning_effort(self.reasoning_effort),
+            "return_details": True,
+        }
+        if response_format is not None:
+            call_kwargs["response_format"] = response_format
+        try:
+            return await self.call_llm(messages, **call_kwargs)
+        except StructuredOutputRejectedError:
+            if response_format is None:
+                raise
+            logger.warning(
+                "[PHASE] agent=%s model=%s structured output rejected; retrying without response_format",
+                self.agent_id,
+                model,
+            )
+            return await self.call_llm(
+                messages,
+                model=model,
+                reasoning_effort=self._resolve_reasoning_effort(self.reasoning_effort),
+                return_details=True,
+            )
+
+    @staticmethod
+    def _should_inspect_task_report(
+        task: Dict[str, Any], schema_valid: bool, instance: Any
+    ) -> bool:
+        if not schema_valid:
+            return True
+        report = extract_task_report(instance)
+        if report is None:
+            return True
+        path = (
+            ("task_report",)
+            if isinstance(instance, dict) and instance.get("task_report") is report
+            else ("final_output", "task_report")
+        )
+        schema = task.get(TaskSchema.OUTPUT_SCHEMA)
+        return not schema_declares_property_path(schema, path, instance)
+
+    @staticmethod
+    def _phase_collected_output(final_text: str, tool_events: List[Dict[str, Any]]) -> str:
+        if not tool_events:
+            return final_text
+        return json.dumps(
+            {
+                "final_response": final_text,
+                "tool_observations": [
+                    {
+                        "name": event.get("name"),
+                        "call_id": event.get("call_id"),
+                        "args": event.get("args"),
+                        "result": journal_safe_tool_result(event.get("result")),
+                    }
+                    for event in tool_events
+                ],
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+
+    async def _finalize_phase_output(
+        self,
+        task: Dict[str, Any],
+        system_prompt: str,
+        task_context: str,
+        collected_output: str,
+    ) -> tuple[Optional[str], Optional[Dict[str, Any]], Optional[str]]:
+        model = self._resolve_project_model()
+        response_format = self._phase_output_response_format(task, model)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"{task_context}\n\n"
+                    "The tool work is complete. Produce only the final JSON domain payload. "
+                    "Do not call tools, add status fields, or explain the result.\n\n"
+                    f"Collected result:\n{collected_output}"
+                ),
+            },
+        ]
+        try:
+            response = await self._call_phase_output(
+                messages, model, response_format
+            )
+        except Exception as exc:
+            return None, ResultSchema.create(
+                status=TaskStatus.FAILED,
+                output=collected_output,
+                reasoning=f"Phase output finalization failed: {exc}",
+                error_type="phase_output_finalization_failed",
+            ), None
+        if isinstance(response, dict):
+            content = response.get("content") or ""
+            provider_error = (response.get("error") or "").strip()
+            stop_reason = response.get("finish_reason") or response.get("stop_reason")
+        else:
+            content = response if isinstance(response, str) else ""
+            provider_error = ""
+            stop_reason = None
+        finalization_result = apply_terminal_gate(
+            final_text=content,
+            parsed_output=None,
+            stop_reason=stop_reason,
+            provider_error=provider_error,
+            tool_events=[],
+            reasoning="Phase output finalization",
+            final_envelope=False,
+        )
+        if stop_reason not in (None, "stop") or not ResultSchema.is_completed(
+            finalization_result
+        ):
+            reasoning = finalization_result["reasoning"]
+            if ResultSchema.is_completed(finalization_result):
+                reasoning = f"Phase output finalization did not finish (stop_reason={stop_reason})"
+            return (
+                None,
+                ResultSchema.create(
+                    status=TaskStatus.FAILED,
+                    output=collected_output,
+                    reasoning=reasoning,
+                    error=provider_error or None,
+                    error_type="phase_output_finalization_failed",
+                    generation_outcome=finalization_result["generation_outcome"],
+                ),
+                stop_reason,
+            )
+        return content.strip(), None, stop_reason
+
+    def _validate_phase_output(
+        self,
+        task: Dict[str, Any],
+        raw_output: Any,
+        default_output: Any,
+        retry_source_output: Any = None,
+    ) -> tuple[Any, Optional[Dict[str, Any]]]:
+        schema = task.get(TaskSchema.OUTPUT_SCHEMA)
+        if schema is None:
+            return default_output, None
+        try:
+            output, error = parse_and_validate_phase_output(schema, raw_output)
+        except PhaseOutputSchemaError as exc:
+            return default_output, ResultSchema.create(
+                status=TaskStatus.FAILED,
+                output=default_output,
+                reasoning=f"Phase output schema is invalid: {exc}",
+                error_type="invalid_output_schema",
+            )
+        if error is None:
+            return output, None
+        return output, ResultSchema.create(
+            status=TaskStatus.FAILED,
+            output=retry_source_output if retry_source_output is not None else output,
+            reasoning=(
+                "Phase output schema violation at "
+                f"{error['path'] or '/'}: expected {error['expected']}, got {error['got']}"
+            ),
+            error_type="output_schema_violation",
+            output_schema_error=error,
+        )
 
     async def _save_conversation_message(self, task: Dict[str, Any], content: str):
         if not self.shared_context:
@@ -1042,26 +1437,36 @@ class GenericAgent(BaseAgent):
         exact_runtime = getattr(self, "_exact_tool_runtime", None)
         if exact_runtime is not None:
             output = await exact_runtime.resolve_output(output)
+            output_schema = (task or {}).get(TaskSchema.OUTPUT_SCHEMA)
+            if output_schema:
+                check_output_schema(output, output_schema)
 
         save_keys, mode = self._resolve_output_save_keys(task)
         if not save_keys:
             logger.info("[SAVE_OUTPUT] agent=%s save_key=None mode=%s - skipping save", self.agent_id, mode)
             return output
-        if not self.shared_context or not output:
+        if not self.shared_context or (
+            output is None and (task is None or task.get(TaskSchema.OUTPUT_SCHEMA) is None)
+        ):
             logger.warning(
-                "[SAVE_OUTPUT] agent=%s keys=%s mode=%s shared_context=%s output=%s - skipping save",
+                "[SAVE_OUTPUT] agent=%s keys=%s mode=%s shared_context=%s output_is_none=%s - skipping save",
                 self.agent_id,
                 save_keys,
                 mode,
                 bool(self.shared_context),
-                bool(output),
+                output is None,
             )
             return output
 
         logger.info("[SAVE_OUTPUT] agent=%s saving to keys=%s mode=%s", self.agent_id, save_keys, mode)
         try:
             if mode == "contract":
-                saved_keys = await self._save_contract_outputs(save_keys, output)
+                saved_keys = await self._save_contract_outputs(
+                    save_keys,
+                    output,
+                    preserve_json_strings=task is not None
+                    and task.get(TaskSchema.OUTPUT_SCHEMA) is not None,
+                )
             else:
                 legacy_key = save_keys[0]
                 await self._save_legacy_output(legacy_key, output)
@@ -1097,7 +1502,7 @@ class GenericAgent(BaseAgent):
         return ([self.output_save_key] if self.output_save_key else []), "legacy"
 
     async def _save_contract_outputs(
-        self, keys: List[str], output: Any
+        self, keys: List[str], output: Any, *, preserve_json_strings: bool = False
     ) -> List[str]:
         """Save contract outputs through the SharedContext logical write path.
 
@@ -1107,8 +1512,10 @@ class GenericAgent(BaseAgent):
         if not hasattr(self.shared_context, "write_context_key"):
             raise RuntimeError("shared_context does not support contract writes")
 
+        write_options = {"preserve_json_strings": True} if preserve_json_strings else {}
+
         if len(keys) == 1:
-            await self.shared_context.write_context_key(keys[0], output)
+            await self.shared_context.write_context_key(keys[0], output, **write_options)
             return keys
 
         if not isinstance(output, dict):
@@ -1129,7 +1536,7 @@ class GenericAgent(BaseAgent):
                     key,
                 )
                 continue
-            await self.shared_context.write_context_key(key, output[key])
+            await self.shared_context.write_context_key(key, output[key], **write_options)
             saved_keys.append(key)
         return saved_keys
 

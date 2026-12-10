@@ -97,16 +97,9 @@ def get_tool_schemas(tool_ids: Iterable[str]) -> List[ToolSchema]:
 
 
 def _doc_matches_tenant(doc: dict, tenant_id: Optional[str]) -> bool:
-    if doc.get("source") != "mcp_server":
-        return True
-    if not tenant_id:
-        return False
-    doc_tenant = str(doc.get("tenant_id") or "__root__")
-    # Shared platform offering (ADR-0013): visible to every tenant, same rule as
-    # dispatch; select_effective_tool_docs_for_allow prefers the tenant's fork.
-    if doc_tenant == "__system__":
-        return True
-    return doc_tenant == str(tenant_id)
+    from config.tool_configuration_schema import tool_doc_visible_for_tenant
+
+    return tool_doc_visible_for_tenant(doc, tenant_id)
 
 
 async def get_tool_schemas_for_agent(
@@ -158,7 +151,7 @@ async def get_tool_schemas_for_agent(
     allow = frozenset(allowed_tool_ids)
     selected_docs = drop_disabled_effective_docs(
         select_effective_tool_docs_for_allow(
-            [doc for doc in docs if isinstance(doc, dict) and _doc_matches_tenant(doc, tenant_id)],
+            [doc for doc in docs if isinstance(doc, dict)],
             allow,
             tenant_id=tenant_id,
         )

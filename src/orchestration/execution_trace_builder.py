@@ -1,4 +1,3 @@
-"""Read-only data access and serialization for the semantic Trace canvas."""
 from __future__ import annotations
 
 import asyncio
@@ -167,8 +166,7 @@ class ExecutionTraceBuilder:
         input_lookup = getattr(self.message_store, "get_trace_input_message", None)
         input_call = input_lookup(project_id) if input_lookup else asyncio.sleep(0, result=None)
         artifact_call = self.artifact_store.list_trace_metadata(project_id, limit=ARTIFACT_LIMIT) if self.artifact_store else asyncio.sleep(0, result=[])
-        deployment_lookup = getattr(self.storage, "list_trace_deployments", None)
-        deployment_call = deployment_lookup(project_id, limit=DEPLOYMENT_LIMIT) if deployment_lookup else self.storage.get_project_deployments(project_id)
+        deployment_call = self.storage.list_trace_deployments(project_id, limit=DEPLOYMENT_LIMIT)
         names = ("events", "messages", "agent_llm_calls", "a2a_task_state", "snapshots", "deployments", "artifacts", "agent_results", "input_message")
         snapshot_ids: list[str] = []
         if run_id is None:
@@ -292,6 +290,7 @@ class ExecutionTraceBuilder:
             artifacts=sources["artifacts"] or [], deployments=sources["deployments"] or [],
             agent_results=sources["agent_results"] or [],
             input_message=sources["input_message"] if isinstance(sources["input_message"], dict) else None,
+            project_run_ids=live_ids,
             warnings=warnings,
             partial=partial,
         )

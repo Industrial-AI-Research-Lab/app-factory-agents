@@ -7,6 +7,7 @@ import logging
 import weakref
 from enum import Enum
 from typing import Iterable
+from storage.terminal_attempt import TERMINAL_PERSISTENCE_BLOCKER
 
 logger = logging.getLogger(__name__)
 
@@ -23,19 +24,10 @@ def is_workflow_task_explicit_cancel(task: asyncio.Task) -> bool:
     return task in _explicit_cancel_tasks
 
 UNEXPECTED_CANCEL_REASON = "workflow_task_cancelled_unexpectedly"
-ABNORMAL_TERMINAL_RESUME_BLOCKED = "abnormal_workflow_terminal"
-EXTERNAL_TOOL_OUTCOME_UNKNOWN = "external_tool_outcome_unknown"
+ABNORMAL_TERMINAL_RESUME_BLOCKED = TERMINAL_PERSISTENCE_BLOCKER
+REPEATED_RUNTIME_LOSS = "repeated_runtime_loss"
 SESSION_UNAVAILABLE_STOP = "session_unavailable"
 TOOL_INTERRUPTED_BEFORE_RESULT = "tool interrupted before result was recorded"
-
-
-class ExternalToolOutcomeUnknownError(Exception):
-    """Side-effecting tool may have run; live execution must not retry."""
-
-    def __init__(self, tool_name: str = "", call_id: str = ""):
-        self.tool_name = tool_name
-        self.call_id = call_id
-        super().__init__(EXTERNAL_TOOL_OUTCOME_UNKNOWN)
 
 
 class SessionUnavailableStopError(Exception):
@@ -49,16 +41,6 @@ class SessionUnavailableStopError(Exception):
 
 class ResumeBlockedLookupError(Exception):
     """Active run could not be read to verify resume safety."""
-
-
-def raise_if_tool_outcome_unknown(
-    result: dict,
-    tool_name: str,
-    call_id: str = "",
-) -> None:
-    """Fail closed when a tool result marks its side-effect outcome unknown."""
-    if isinstance(result, dict) and result.get("outcome_unknown"):
-        raise ExternalToolOutcomeUnknownError(tool_name, call_id)
 
 
 def raise_if_session_unavailable(
@@ -107,23 +89,30 @@ async def cancel_and_await(
     label: str = "child",
 ) -> None:
     """Cancel child tasks and await completion before the parent returns."""
-    pending = [t for t in tasks if t is not None and not t.done()]
+    children = list(dict.fromkeys(t for t in tasks if t is not None))
+    pending = [t for t in children if not t.done()]
     for task in pending:
         task.cancel()
-    for i, task in enumerate(pending):
+
+    if not children:
+        return
+
+    drain = asyncio.gather(*children, return_exceptions=True)
+    interrupted = None
+    while True:
         try:
-            await task
-        except asyncio.CancelledError:
-            if asyncio.current_task() is not None and asyncio.current_task().cancelling():
-                # Drain remaining tasks before propagating so they don't leak.
-                remaining = [t for t in pending[i + 1:] if not t.done()]
-                if remaining:
-                    await asyncio.gather(*remaining, return_exceptions=True)
-                raise
-        except Exception as exc:
+            outcomes = await asyncio.shield(drain)
+            break
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+
+    for task, outcome in zip(children, outcomes):
+        if task in pending and isinstance(outcome, Exception):
             logger.warning(
                 "[WORKFLOW_TASK] %s task=%s raised during cancel-and-await: %s",
                 label,
                 getattr(task, "get_name", lambda: "child")(),
-                exc,
+                outcome,
             )
+    if interrupted is not None:
+        raise interrupted

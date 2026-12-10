@@ -23,10 +23,16 @@ from schemas import TaskSchema, ResultSchema, TaskStatus, EventSchema
 from telemetry.tracer import get_tracer
 from context.shared_context import FULL_CONTEXT_READS_TOKEN, WORKFLOW_DEFAULT_READS_TOKEN
 from llm.agent_model_params import DEFAULT_AGENT_MODEL
+from llm.connection_profile import (
+    current_connection_profile,
+    current_connection_routing_context,
+)
+from llm.connection_resolver import resolve_connection_profile
 from llm.model_config import get_context_length_from_cache, get_model_registry
 from llm.request_policy import UNSET
+from agents.terminal_contract import sse_status_for_tool_result
 from agents.vision_tool_result import journal_safe_tool_result
-from tools.external_call_outcome import without_call_observation
+from tools.mcp_executor import in_fan_out_calls
 
 # Interim valve until the compaction engine (AppFactory-149) owns context
 # pressure. Budget is estimated tokens (chars/4 of this share of the live
@@ -40,6 +46,12 @@ ESTIMATED_CHARS_PER_TOKEN = 4
 # has no pinned version to seed and falls back to the latest stored summary." A
 # resolved value (str or None) means the fold picked exactly what to seed.
 _UNSET_SEED = object()
+
+# The calls one tool makes for its own walk report no tool_started and one tool_executed per
+# this many seconds, without the result: the run page marks a run idle after 8 s with no
+# tool_executed.
+_FAN_OUT_EVENT_SECONDS = 2.0
+LLM_CALL_RETRY_BACKOFF_S = (2.0, 4.0)
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +152,7 @@ class BaseAgent(ABC):
         self.llm_client = None
         self.event_emitter = None
         self.mcp_executor = None
+        self._fan_out_event_at = float("-inf")
         self.agent_pool: List[Any] | None = None
         self.allowed_delegation_targets: List[str] | None = None
         # AppFactory-154: delegation reviewer seam, set per orchestrate-run by the
@@ -287,12 +300,7 @@ class BaseAgent(ABC):
                 "project_id": sc.project_id,
                 "run_id": getattr(sc, "run_id", None),
                 "agent_id": self.agent_id,
-                # current_task is a plain dict — getattr silently yielded None
-                # here for every capture until restart recovery needed the id.
-                "task_id": (
-                    (TaskSchema.get_id(self.current_task) or None)
-                    if isinstance(self.current_task, dict) else None
-                ),
+                "task_id": self._current_task_scope()["task_id"],
                 "turn_index": 0,
                 "started_at": capture["started_at"],
                 "completed_at": datetime.now(timezone.utc).isoformat(),
@@ -353,21 +361,14 @@ class BaseAgent(ABC):
             "project_id": getattr(sc, "project_id", None) if sc else None,
             "run_id": getattr(sc, "run_id", None) if sc else None,
             "agent_id": self.agent_id,
-            # current_task is a plain dict; getattr(dict, "task_id") is always
-            # None, so journal records and captures shipped without task_id
-            # until restart recovery (ADR-0009) made the attempt id load-bearing.
-            "task_id": (
-                (TaskSchema.get_id(self.current_task) or None)
-                if isinstance(self.current_task, dict) else None
-            ),
+            **self._current_task_scope(),
             "agent_llm_calls_store": store,
             "message_store": getattr(sc, "message_store", None) if sc else None,
             "event_emitter": self.event_emitter,
-            "workflow_node_id": (
-                self.current_task.get("workflow_node_id")
-                if isinstance(self.current_task, dict) else None
-            ),
         }
+
+    def _current_task_scope(self) -> Dict[str, Any]:
+        return TaskSchema.scope(self.current_task)
 
     def can_bid_on_phase(self, phase: str | None) -> bool:
         """Return True if this agent is allowed to bid in the given high-level phase.
@@ -655,13 +656,41 @@ class BaseAgent(ABC):
         system/task/plan prefix can't overflow the model; 0 / absent keeps the
         window-derived default.
         """
+        selected_model = self._resolve_project_model()
         window = None
+        profile = current_connection_profile()
+        routing = current_connection_routing_context()
+        if profile is None and routing is not None:
+            try:
+                pinned_slug = (
+                    routing.pinned_connection_slug
+                    if selected_model
+                    in {routing.pinned_model_id, routing.pinned_native_model_id}
+                    else None
+                )
+                profile, _, _ = await resolve_connection_profile(
+                    routing.storage,
+                    routing.tenant_id,
+                    model_id=selected_model,
+                    explicit_bifrost_key=routing.explicit_bifrost_key,
+                    pinned_connection_slug=pinned_slug,
+                )
+            except Exception:
+                profile = None
+        if profile is not None and profile.catalog_row:
+            try:
+                candidate = int(profile.catalog_row.get("context_length"))
+                if candidate > 0:
+                    window = candidate
+            except (TypeError, ValueError):
+                window = None
         try:
-            window = await get_context_length_from_cache(self.model)
+            if window is None:
+                window = await get_context_length_from_cache(selected_model)
         except Exception:
             window = None
         if not window:
-            window = get_model_registry().get_config(self.model).max_context_tokens
+            window = get_model_registry().get_config(selected_model).max_context_tokens
         # Tenant plugin config is unvalidated and the UI Save isn't blocked by the
         # schema squiggle, so this override can arrive as junk ("abc", "10.5"). Degrade
         # to the window default instead of raising into the task build — a config typo
@@ -1100,7 +1129,9 @@ class BaseAgent(ABC):
             if str(key or "").strip()
         ]
         if FULL_CONTEXT_READS_TOKEN in normalized_reads:
-            return dict(full_context)
+            selected = dict(full_context)
+            selected.pop("workflow_approval", None)
+            return selected
 
         selected: Dict[str, Any] = {}
         for key in normalized_reads:
@@ -1265,6 +1296,23 @@ class BaseAgent(ABC):
         if task_context:
             context_parts.append("=== TASK CONTEXT ===")
             context_parts.append(self._json_dumps(task_context))
+            context_parts.append("")
+
+        output_schema = task.get(TaskSchema.OUTPUT_SCHEMA)
+        if output_schema is not None:
+            context_parts.append("=== REQUIRED FINAL OUTPUT SCHEMA ===")
+            context_parts.append(self._json_dumps(output_schema))
+            context_parts.append(
+                "Return the final domain result as JSON matching this schema. "
+                "Do not include task status, reasoning, or tool-call details in that result."
+            )
+            context_parts.append("")
+
+        if TaskSchema.is_format_only(task):
+            context_parts.append("=== FORMAT-ONLY RETRY ===")
+            context_parts.append(
+                "Correct the previous output only. Do not gather new data or call tools."
+            )
             context_parts.append("")
 
     @staticmethod
@@ -1599,9 +1647,9 @@ class BaseAgent(ABC):
         if temperature is UNSET:
             temperature = self._resolve_temperature(self.temperature)
 
-        max_retries = 3
+        max_retries = len(LLM_CALL_RETRY_BACKOFF_S) + 1
         last_error = None
-        
+
         for attempt in range(1, max_retries + 1):
             try:
                 # Abort if project was cancelled
@@ -1639,6 +1687,7 @@ class BaseAgent(ABC):
                             {
                                 "project_id": self.shared_context.project_id if self.shared_context else None,
                                 "agent_id": self.agent_id,
+                                **self._current_task_scope(),
                                 "phase": current_phase,
                                 "timestamp": f"{time.time()}-{_seq[0]}",
                                 **event
@@ -1828,7 +1877,7 @@ class BaseAgent(ABC):
                     raise
 
                 if attempt < max_retries:
-                    wait_time = 2 ** attempt  # Exponential backoff: 2, 4, 8 seconds
+                    wait_time = LLM_CALL_RETRY_BACKOFF_S[attempt - 1]
                     print(f"⏳ Retrying in {wait_time}s...")
                     await asyncio.sleep(wait_time)
         
@@ -1944,6 +1993,7 @@ class BaseAgent(ABC):
                     {
                         "project_id": self.shared_context.project_id if self.shared_context else None,
                         "agent_id": self.agent_id,
+                        **self._current_task_scope(),
                         "phase": current_phase,
                         "timestamp": f"{time.time()}-{_seq[0]}",
                         **event
@@ -2110,21 +2160,32 @@ class BaseAgent(ABC):
         # Get current project ID from context
         project_id = self.shared_context.project_id
 
-        try:
-            visible = params if public_params is None else public_params
-            safe_params = {k: v for k, v in visible.items() if not k.startswith("_")}
+        # File sync needs the active run on create/edit; dispatcher already
+        # stamps creator tools, this covers direct execute_tool callers.
+        if tool_id in ("create_file", "edit_file", "find_replace_in_file") and not params.get(
+            "_run_id"
+        ):
+            run_id = getattr(self.shared_context, "run_id", None)
+            if run_id:
+                params = {**params, "_run_id": run_id}
 
-            await self._emit_event("tool_started", {
-                "agent_id": self.agent_id,
-                "agent_display_name": self.get_display_name(),
-                "tool_id": tool_id,
-                "params": safe_params,
-                "task_id": TaskSchema.get_id(self.current_task) if self.current_task else None,
-                "task_description": self._get_task_title(self.current_task) if self.current_task else None,
-                "task_type": TaskSchema.get_type(self.current_task) if self.current_task else None,
-            })
-        except Exception:
-            pass
+        fan_out = in_fan_out_calls()
+        if not fan_out:
+            try:
+                visible = params if public_params is None else public_params
+                safe_params = {k: v for k, v in visible.items() if not k.startswith("_")}
+
+                await self._emit_event("tool_started", {
+                    "agent_id": self.agent_id,
+                    "agent_display_name": self.get_display_name(),
+                    "tool_id": tool_id,
+                    "params": safe_params,
+                    "task_id": TaskSchema.get_id(self.current_task) if self.current_task else None,
+                    "task_description": self._get_task_title(self.current_task) if self.current_task else None,
+                    "task_type": TaskSchema.get_type(self.current_task) if self.current_task else None,
+                })
+            except Exception:
+                pass
 
         # Execute via MCP (cancellation-aware)
         async def _do_exec():
@@ -2134,37 +2195,48 @@ class BaseAgent(ABC):
                 params
             )
         if self.cancellation_token:
+            from orchestration.workflow_task_lifecycle import cancel_and_await
+
             exec_task = asyncio.create_task(_do_exec())
             waiter = asyncio.create_task(self.cancellation_token.wait())
-            done, pending = await asyncio.wait({exec_task, waiter}, return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
-            if waiter in done:
-                exec_task.cancel()
-                raise RuntimeError("Cancelled")
-            result = exec_task.result()
+            try:
+                done, _ = await asyncio.wait(
+                    {exec_task, waiter}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if waiter in done:
+                    raise RuntimeError("Cancelled")
+                result = exec_task.result()
+            finally:
+                await cancel_and_await((exec_task, waiter), label=f"tool:{tool_id}")
         else:
             result = await _do_exec()
-        result = without_call_observation(result)
 
         # Emit event for UI
         if result_transform is not None:
             result = await result_transform(result)
+        if fan_out:
+            now = time.monotonic()
+            if now - self._fan_out_event_at < _FAN_OUT_EVENT_SECONDS:
+                return result
+            self._fan_out_event_at = now
         visible = params if public_params is None else public_params
         safe_params = {k: v for k, v in visible.items() if not k.startswith("_")}
 
-        # Live result keeps image_data_url for the VL follow-up; events must not.
-        await self._emit_event("tool_executed", {
+        event = {
             "agent_id": self.agent_id,
             "agent_display_name": self.get_display_name(),
             "tool_id": tool_id,
             "params": safe_params,
-            "result": journal_safe_tool_result(result),
+            "status": sse_status_for_tool_result(result),
             "task_id": TaskSchema.get_id(self.current_task) if self.current_task else None,
             "task_description": self._get_task_title(self.current_task) if self.current_task else None,
             "task_type": TaskSchema.get_type(self.current_task) if self.current_task else None,
-        })
-        
+        }
+        if not fan_out:
+            # Live result keeps image_data_url for the VL follow-up; events must not.
+            event["result"] = journal_safe_tool_result(result)
+        await self._emit_event("tool_executed", event)
+
         return result
     
     async def _emit_event(self, event_type: str, data: Dict):

@@ -6,10 +6,10 @@ Covers: login, token response, user CRUD, tenant CRUD.
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated, List, Literal, Optional
 
 from bson import ObjectId
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +39,13 @@ class RefreshRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 ROLE_HIERARCHY = ["viewer", "developer", "tenant_admin", "root"]
+
+
+def role_level(role: str) -> int:
+    try:
+        return ROLE_HIERARCHY.index(role)
+    except ValueError:
+        return -1
 
 
 def _normalize_optional_tenant_id(value: Optional[str]) -> Optional[str]:
@@ -113,6 +120,32 @@ class PasswordResetRequest(BaseModel):
     new_password: str = Field(..., min_length=8)
 
 
+MAX_PREFERENCES_VERSION = 2**53 - 1
+PreferenceVersion = Annotated[int, Field(strict=True, ge=0, le=MAX_PREFERENCES_VERSION)]
+AccountLocale = Literal["en", "ru", "zh-Hans"]
+AccountTheme = Literal["light", "dark", "warm", "system"]
+
+
+class AccountPreferences(BaseModel):
+    locale: AccountLocale | None
+    theme: AccountTheme
+    version: PreferenceVersion | None
+
+
+class AccountPreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    expected_version: PreferenceVersion
+    locale: AccountLocale | None = None
+    theme: AccountTheme = "system"
+
+    @model_validator(mode="after")
+    def require_preference(self):
+        if not self.model_fields_set.intersection({"locale", "theme"}):
+            raise ValueError("Provide at least one preference")
+        return self
+
+
 class MeResponse(BaseModel):
     """GET /api/auth/me — current user info from JWT."""
     user_id: str
@@ -120,6 +153,9 @@ class MeResponse(BaseModel):
     name: str
     role: str
     tenant_id: Optional[str] = None
+    preferences: AccountPreferences
+    preferences_write_enabled: bool
+    preferences_warm_theme_supported: bool
 
 
 class ForgotPasswordRequest(BaseModel):

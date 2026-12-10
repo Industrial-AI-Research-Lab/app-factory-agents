@@ -70,6 +70,24 @@ def records_for_run(
     return [r for r in records if r.get("run_id") == run_id]
 
 
+def records_for_task(
+    records: List[Dict[str, Any]], task_id: Optional[str]
+) -> List[Dict[str, Any]]:
+    """Map items run side by side in one run, each as its own task, and a
+    provider may reuse a call id (ADR-0008), so a sibling's result must not
+    close this task's call. `task_id=None` matches only records stamped
+    with no task.
+    """
+    return [r for r in records if (r.get("data") or {}).get("task_id") == task_id]
+
+
+def latest_call_pair(records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The {"call", "result"} pair of the LATEST call for this id by
+    ``pair_tool_records``' positional rule, or None when no call is recorded."""
+    call_pairs = [p for p in pair_tool_records(records) if p.get("call")]
+    return call_pairs[-1] if call_pairs else None
+
+
 def answered_result(records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """The ``tool_result`` record that closed the LATEST call for this id,
     or None while that call is still open.
@@ -78,15 +96,11 @@ def answered_result(records: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     and the feed already use — not a result count: a duplicate result left
     by the double-delivery tail stays an orphan, so it can neither
     pre-answer a reused call id nor 409 its answer route. Providers reuse
-    ids across runs too (ADR-0008); the (run_id, id) pair key keeps an
+    ids across runs too (ADR-0008); the run id in the pair key keeps an
     older run's closed pair from satisfying or blocking a new question.
-    Shared by the route's open-check and the parking recheck so all three
-    readers agree.
     """
-    call_pairs = [p for p in pair_tool_records(records) if p.get("call")]
-    if not call_pairs:
-        return None
-    return call_pairs[-1].get("result")
+    pair = latest_call_pair(records)
+    return pair.get("result") if pair else None
 
 
 async def handle_ask_human(

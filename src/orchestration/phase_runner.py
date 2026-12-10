@@ -170,7 +170,9 @@ class PhaseRunner:
         if not all(isinstance(value, str) and value for value in (run_id, task_id, agent_id)):
             return _trace_attempt_number(task)
         try:
-            claimed = await self.storage.claim_task_attempt(run_id, task_id, agent_id)
+            claimed = await self.storage.claim_task_attempt(
+                run_id, task_id, agent_id, node_id=task.get(TaskSchema.WORKFLOW_NODE_ID)
+            )
         except Exception as exc:
             logger.warning(
                 "[ATTEMPT] run_id=%s task_id=%s agent_id=%s status=claim_failed error=%s",
@@ -542,31 +544,37 @@ class PhaseRunner:
         delegation_reviewers: Any = None,
         resume_attempt: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        Run a phase with a specific agent type (no auction).
-
-        Args:
-            project_id: Project ID
-            task: Task to execute
-            agent_type: Bare agent name from workflow node (e.g., "human_expert")
-            agents: List of available agents
-            tenant_id: Project tenant for configuration identity resolution
-            delegation_reviewers: Optional AppFactory-154 reviewer seam for this run
-            resume_attempt: Restart-resume marker ({task_id, agent_id, ...});
-                adopted only after agent resolution, and only when the
-                resolved agent IS the recorded one — the node's agent_type
-                may have been edited between crash and resume, and a reused
-                task id under a different agent would splice two agents'
-                transcripts into one attempt
-
-        Returns:
-            Task result
-        """
         agent = await self.resolve_direct_agent(agent_type, agents, tenant_id)
 
         if not agent:
             raise RuntimeError(f"No agent found with type: {agent_type}")
+        return await self.run_task_with_agent(
+            project_id,
+            task,
+            agent,
+            phase=phase,
+            delegation_reviewers=delegation_reviewers,
+            resume_attempt=resume_attempt,
+        )
 
+    async def run_task_with_agent(
+        self,
+        project_id: str,
+        task: Dict[str, Any],
+        agent: Any,
+        *,
+        phase: Optional[str] = None,
+        delegation_reviewers: Any = None,
+        resume_attempt: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run ``task`` on an agent the caller already resolved.
+
+        ``resume_attempt`` ({task_id, agent_id, ...}) is adopted only when
+        ``agent`` is the recorded one: the node's agent_type may have been
+        edited between crash and resume, and a reused task id under a
+        different agent would splice two agents' transcripts into one attempt.
+        """
+        agent_type = getattr(agent, "agent_type", None)
         if resume_attempt:
             if getattr(agent, "agent_id", None) == resume_attempt.get("agent_id"):
                 task[TaskSchema.TASK_ID] = resume_attempt["task_id"]
@@ -677,6 +685,8 @@ class PhaseRunner:
         project_id: str,
         status: str,
         project_state: Optional[Dict] = None,
+        *,
+        node_id: Optional[str] = None,
     ):
         """Emit phase transition event"""
         # Keep project state in sync for UI status cards
@@ -710,7 +720,7 @@ class PhaseRunner:
         # Pull run_id from project_state — phase events are run-scoped, so the
         # UI can filter them when viewing previous runs.
         run_id = project_state.get("run_id") if project_state else None
-        await self.event_emitter.emit(event_name, run_id, {
+        payload = {
             "project_id": project_id,
             "phase": phase,
             "status": status,
@@ -722,5 +732,9 @@ class PhaseRunner:
             # were 1 hour off (verified on project 7c2243a7 where the chat
             # showed "phase → planning → started [60m 5s]" for a phase that
             # had fired 5s earlier).
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        })
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        # Same start-node id on started/completed — one phase_label can sit on several nodes.
+        if node_id is not None:
+            payload["node_id"] = node_id
+        await self.event_emitter.emit(event_name, run_id, payload)

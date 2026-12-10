@@ -35,10 +35,12 @@ _MANUAL_BUILTIN_TOOL_IDS = frozenset(
         "edit",
         "glob",
         "grep",
+        "mcp_build_from_sandbox",
+        "mcp_probe_built_image",
         "read",
+        "tavily_search",
     }
 )
-
 
 class _ToolsYamlUnavailable(OSError):
     """Transient ``tools.yaml`` read failure — must not be cached."""
@@ -181,6 +183,172 @@ def apply_agent_tool_allowlist_normalization(doc: Mapping[str, Any]) -> dict:
     out = dict(doc)
     out["allowed_tools"] = reg
     out["allowed_mcp_tools"] = mcp
+    return out
+
+
+def apply_legacy_builtin_allow_remap(agent: Any, docs: Optional[List[Mapping[str, Any]]] = None) -> bool:
+    """Uses ``agent.tool_registry`` docs when ``docs`` is omitted. Returns whether
+    any allow-list field changed.
+    """
+    from config.tool_configuration_schema import remap_legacy_builtin_allow_list
+
+    cfg = getattr(agent, "config", None)
+    if not isinstance(cfg, dict):
+        return False
+    if docs is None:
+        docs = []
+        registry = getattr(agent, "tool_registry", None)
+        if registry is not None:
+            as_doc = getattr(registry, "_registry_tool_as_doc", None)
+            for tool in getattr(registry, "tools", None) or []:
+                if not isinstance(tool, dict):
+                    continue
+                docs.append(as_doc(tool) if callable(as_doc) else tool)
+    tenant = str(cfg.get("tenant_id") or "").strip()
+    if not tenant:
+        shared = getattr(agent, "shared_context", None)
+        tenant = str(getattr(shared, "tenant_id", None) or "").strip()
+    changed = False
+    for field in ("allowed_tools", "allowed_mcp_tools"):
+        remapped = remap_legacy_builtin_allow_list(
+            cfg.get(field), tenant_id=tenant, docs=docs,
+        )
+        old = [str(v).strip() for v in (cfg.get(field) or []) if str(v or "").strip()]
+        if remapped != old:
+            cfg[field] = remapped
+            changed = True
+    if not changed:
+        return False
+    agent.config = cfg
+    agent.allowed_tools = list(cfg.get("allowed_tools") or [])
+    agent.allowed_mcp_tools = list(cfg.get("allowed_mcp_tools") or [])
+    agent._effective_allowed_tools = effective_allowed_tool_ids(cfg)
+    return True
+
+
+def _drop_stale_opaque_allow_refs(
+    values: List[str],
+    *,
+    docs: List[Mapping[str, Any]],
+) -> List[str]:
+    from config.configuration_resolution import is_opaque_storage_id
+
+    live_ids = {
+        str(d.get("_id") or d.get("tool_id") or "").strip()
+        for d in docs
+        if isinstance(d, Mapping)
+    }
+    live_ids.discard("")
+    out: List[str] = []
+    seen: set[str] = set()
+    for ref in values:
+        if is_opaque_storage_id(ref) and ref not in live_ids:
+            continue
+        if ref not in seen:
+            seen.add(ref)
+            out.append(ref)
+    return out
+
+
+def _unresolved_opaque_allow_refs(
+    values: List[str],
+    *,
+    tenant_id: str | None,
+    docs: List[Mapping[str, Any]],
+) -> List[str]:
+    from config.configuration_resolution import is_opaque_storage_id
+    from config.tool_configuration_schema import (
+        _legacy_builtin_allow_maps,
+        _map_one_legacy_builtin_allow_ref,
+    )
+
+    leftover_wire_by_id, preserved = _legacy_builtin_allow_maps(
+        tenant_id=tenant_id, docs=docs,
+    )
+    live_ids = {
+        str(d.get("_id") or d.get("tool_id") or "").strip()
+        for d in docs
+        if isinstance(d, Mapping)
+    }
+    live_ids.discard("")
+    tenant = str(tenant_id or "").strip()
+    unresolved: List[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        ref = str(raw or "").strip()
+        if not ref or not is_opaque_storage_id(ref) or ref in seen:
+            continue
+        seen.add(ref)
+        mapped = _map_one_legacy_builtin_allow_ref(
+            ref,
+            tenant_id=tenant,
+            leftover_wire_by_id=leftover_wire_by_id,
+            preserved=preserved,
+        )
+        if mapped == ref and ref not in live_ids:
+            unresolved.append(ref)
+    return unresolved
+
+
+async def refresh_and_canonicalize_agent_allow_lists(
+    storage: Any,
+    merged: Mapping[str, Any],
+    *,
+    updates: Mapping[str, Any],
+    storage_id: str,
+) -> dict:
+    """When the request did not touch allow-lists and the agent doc already exists,
+    omit them from the save payload so a concurrent m0002 remap is not overwritten.
+    On first insert, remap and keep the merged lists. When the request did touch
+    them, remap leftover / ``{tenant}__wire`` refs and reject unresolved opaque
+    storage ids.
+    """
+    from config.tool_configuration_schema import remap_legacy_builtin_allow_list
+    from storage.tool_doc_storage import get_all_tool_configurations_for_registry
+
+    out = dict(merged)
+    work_updates: Mapping[str, Any] = updates
+    allow_untouched = (
+        "allowed_tools" not in updates and "allowed_mcp_tools" not in updates
+    )
+    if allow_untouched:
+        existing = await storage.get_agent_configuration(storage_id)
+        if existing is not None:
+            # Leave DB allow-lists alone: a stale merge must not $set [] after m0002
+            # already rewrote UUID→wire and deleted leftover docs.
+            out.pop("allowed_tools", None)
+            out.pop("allowed_mcp_tools", None)
+            return out
+        work_updates = {
+            "allowed_tools": list(out.get("allowed_tools") or []),
+            "allowed_mcp_tools": list(out.get("allowed_mcp_tools") or []),
+        }
+
+    docs = await get_all_tool_configurations_for_registry(
+        storage, enabled_only=False,
+    )
+    tenant = str(out.get("tenant_id") or "").strip()
+    for field in ("allowed_tools", "allowed_mcp_tools"):
+        if field not in work_updates:
+            out.pop(field, None)
+            continue
+        original = [
+            str(v).strip()
+            for v in (out.get(field) or [])
+            if str(v or "").strip()
+        ]
+        unresolved = _unresolved_opaque_allow_refs(
+            original, tenant_id=tenant, docs=docs,
+        )
+        if unresolved:
+            raise ValueError(
+                "allow-list references unresolved builtin storage ids: "
+                + ", ".join(unresolved)
+            )
+        remapped = remap_legacy_builtin_allow_list(
+            original, tenant_id=tenant, docs=docs,
+        )
+        out[field] = _drop_stale_opaque_allow_refs(remapped, docs=docs)
     return out
 
 

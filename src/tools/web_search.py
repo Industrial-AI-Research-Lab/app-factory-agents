@@ -19,7 +19,7 @@ async def web_search(query: str, max_results: int = 5, timeout_seconds: float = 
             resp = await client.get(url, headers={"User-Agent": "AppFactory-websearch/0.1"})
             html = resp.text or ""
     except Exception as e:
-        return {"status": "error", "error": str(e), "results": []}
+        return {"status": "error", "error": str(e) or f"{type(e).__name__} (no message)", "results": []}
 
     results: List[Dict[str, str]] = []
 

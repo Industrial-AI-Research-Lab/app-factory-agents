@@ -31,13 +31,15 @@ class TaskSchema:
     READS = "reads"
     WRITES = "writes"
     RETRY_FEEDBACK = "retry_feedback"
+    OUTPUT_SCHEMA = "output_schema"
+    FORMAT_ONLY = "format_only"
     SUPPRESS_ASSISTANT_MESSAGE = "suppress_assistant_message"
     TRACE_ATTEMPT = "_trace_attempt"
     WORKFLOW_NODE_ID = "workflow_node_id"
     WORKFLOW_NODE_LABEL = "workflow_node_label"
     NEXT_STEP = "next_step"
     WORKFLOW_STAGE_FIELDS = (WORKFLOW_NODE_ID, WORKFLOW_NODE_LABEL, NEXT_STEP)
-    
+
     @staticmethod
     def create(
         task_id: str,
@@ -78,7 +80,16 @@ class TaskSchema:
     def get_id(task: Dict[str, Any]) -> str:
         """Get task ID from task dict."""
         return task.get(TaskSchema.TASK_ID, "")
-    
+
+    @staticmethod
+    def scope(task: Any) -> Dict[str, Any]:
+        if not isinstance(task, dict):
+            return {"task_id": None, "workflow_node_id": None}
+        return {
+            "task_id": TaskSchema.get_id(task) or None,
+            "workflow_node_id": task.get("workflow_node_id"),
+        }
+
     @staticmethod
     def get_project_id(task: Dict[str, Any]) -> str:
         """Get project ID from task dict."""
@@ -154,6 +165,10 @@ class TaskSchema:
         return {
             key: task[key] for key in TaskSchema.WORKFLOW_STAGE_FIELDS if key in task
         }
+
+    @staticmethod
+    def is_format_only(task: Dict[str, Any]) -> bool:
+        return task.get(TaskSchema.FORMAT_ONLY) is True
 
     @staticmethod
     def should_suppress_assistant_message(task: Dict[str, Any]) -> bool:

@@ -227,9 +227,7 @@ class DelegationReviewers:
             )
 
     async def _human_gate(self, agent, child_agent, result, task_id, attempt):
-        # gate_node_id/approval_type MUST be unique per (task, attempt): ApprovalManager's
-        # dup-guard treats APPROVED as active and would otherwise collapse sequential
-        # delegation approvals into the first one (auto-approving the rest).
+        # Distinct task attempts must not share a pending approval card.
         gate_id = f"delegation::{child_agent}::{task_id}::{attempt}"
         output = ResultSchema.get_output(result) if isinstance(result, dict) else result
         display_name = self._child_display_name(agent, child_agent)

@@ -1,18 +1,29 @@
 """Terminal result and error projection for the semantic Trace."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Callable
+
+from orchestration.semantic_trace_results import when
+
+
+def _event_sort(event: dict) -> tuple[datetime, str] | None:
+    stamp = when(event)
+    if stamp is None:
+        return None
+    return (stamp, str(event.get("event_id") or event.get("id") or ""))
 
 
 def add_error(graph: Any, parent: str, run_id: str | None, source_id: str, title: str,
-              correlation: str, sequence: int | None, details: dict[str, Any] | None = None) -> str:
+              correlation: str, sequence: int | None, details: dict[str, Any] | None = None,
+              sort_key: tuple[datetime, str] | None = None) -> str:
     error_details = {"source_id": source_id, "display_status": "failed"}
     if details:
         error_details.update(details)
     node_id = f"error:{run_id or 'project'}:{source_id}"
     graph.node(
         node_id=node_id, node_type="error", parent_id=parent, run_id=run_id, title="Error", summary=title,
-        details=error_details, correlation=correlation, sequence=sequence,
+        details=error_details, correlation=correlation, sequence=sequence, sort_key=sort_key,
     )
     graph.edge(parent, node_id, "failed", correlation)
     return node_id
@@ -55,18 +66,23 @@ def add_terminal_results(
                  and node.get("details", {}).get("result_source") in {"assistant_message", "not_recorded", "task_terminal"}),
                 None,
             )
+            event_sort = _event_sort(event)
             if existing:
                 existing["details"]["terminal_event_id"] = event.get("event_id")
                 existing["details"]["display_status"] = "completed"
                 if existing["details"].get("result_source") == "not_recorded":
                     existing["details"]["result_source"] = "task_terminal"
                     existing["summary"] = text_for(data.get("task_description") or "Task completed")
+                if event_sort and not existing.get("started_at"):
+                    existing["_trace_sort_key"] = event_sort
+                    existing["started_at"] = event_sort[0].isoformat()
                 continue
             result_id = f"result:{run_id or 'project'}:{event.get('event_id')}"
             graph.node(
                 node_id=result_id, node_type="result", parent_id=parent, run_id=run_id, title="Result",
                 summary=text_for(data.get("task_description") or "Task completed"),
                 details={"display_status": "completed"}, sequence=data.get("sequence"), correlation=correlation,
+                sort_key=event_sort,
             )
             graph.edge(parent, result_id, "produced", correlation)
             continue
@@ -125,12 +141,13 @@ def add_terminal_results(
             else:
                 error = add_error(
                     graph, parent, run_id, str(event.get("event_id") or kind), failure_title,
-                    correlation, data.get("sequence"), error_details,
+                    correlation, data.get("sequence"), error_details, sort_key=_event_sort(event),
                 )
         else:
             error = add_error(
                 graph, parent, run_id, str(event.get("event_id") or kind),
                 failure_title, correlation, data.get("sequence"), error_details,
+                sort_key=_event_sort(event),
             )
         if kind in {"task_failed", "task_error"}:
             errors_by_identity[identity] = error
@@ -145,6 +162,7 @@ def add_terminal_results(
             graph.node(
                 node_id=result_id, node_type="result", parent_id=error, run_id=run_id, title="Result", summary="Failed",
                 details={"display_status": "failed"}, correlation=correlation, sequence=data.get("sequence"),
+                sort_key=_event_sort(event),
             )
             graph.edge(error, result_id, "failed", correlation)
             failed_results_by_error[error] = result_id

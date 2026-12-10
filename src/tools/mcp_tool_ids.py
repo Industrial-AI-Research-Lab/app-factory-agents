@@ -24,6 +24,33 @@ class McpSegmentIdError(ValueError):
     """Invalid MCP server key or bare tool name (dots/spaces not allowed)."""
 
 
+_RESERVED_MCP_SERVER_PREFIXES = ("img-probe--",)
+_RESERVED_MCP_SERVER_SUFFIXES = ("-img-probe",)
+
+
+def mcp_server_id_docker_form(value: str) -> str:
+    out = "".join(
+        ch if (ch.isalnum() or ch in "-_.") else "-"
+        for ch in str(value or "").strip().lower()
+    )
+    return out.strip("-_.")
+
+
+def is_reserved_mcp_server_id(value: str) -> bool:
+    """True when the id or its Docker-name form collides with probe runtime ids."""
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    forms = {raw, raw.lower(), mcp_server_id_docker_form(raw)}
+    forms.discard("")
+    for form in forms:
+        if any(form.startswith(p) for p in _RESERVED_MCP_SERVER_PREFIXES):
+            return True
+        if any(form.endswith(s) for s in _RESERVED_MCP_SERVER_SUFFIXES):
+            return True
+    return False
+
+
 def validate_mcp_segment_id(value: str, field_label: str) -> str:
     """Require ``[a-zA-Z0-9_-]+`` for ``mcp_server`` and MCP tool ``name`` fields."""
     raw = str(value or "").strip()
@@ -33,6 +60,10 @@ def validate_mcp_segment_id(value: str, field_label: str) -> str:
         raise McpSegmentIdError(
             f"{field_label} '{value}' is invalid "
             "(use letters, numbers, hyphen, underscore only; no dots)"
+        )
+    if field_label in ("mcp_server", "server_id") and is_reserved_mcp_server_id(raw):
+        raise McpSegmentIdError(
+            f"{field_label} '{value}' uses a reserved probe runtime id"
         )
     return raw
 

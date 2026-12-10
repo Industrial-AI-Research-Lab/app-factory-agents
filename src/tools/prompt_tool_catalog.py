@@ -83,7 +83,19 @@ async def build_tool_catalog_text(
     if not allowed_tool_ids:
         return ""
 
-    allowed_set = frozenset(allowed_tool_ids)
+    from config.tool_configuration_schema import resolve_legacy_builtin_allow_refs
+
+    resolve_docs = registry_tools if registry_tools else None
+    ordered_allow: List[str] = []
+    seen_allow: set[str] = set()
+    for raw in allowed_tool_ids:
+        for ref in resolve_legacy_builtin_allow_refs(
+            [raw], tenant_id=tenant_id, docs=resolve_docs,
+        ):
+            if ref not in seen_allow:
+                seen_allow.add(ref)
+                ordered_allow.append(ref)
+    allowed_set = frozenset(ordered_allow)
     tool_map: Dict[str, Dict[str, Any]] = {}
 
     # Refs whose effective doc is disabled: both schema builders drop those after
@@ -94,9 +106,7 @@ async def build_tool_catalog_text(
     # Primary: in-memory registry (same source as get_schemas_for_agent when registry is used).
     # Visibility and key matching MUST mirror the schema path (ToolRegistry):
     # allowed_tools references builtins by wire name while rows key on the
-    # storage UUID, and builtins are tenant-global — resolving by id-only or
-    # tenant-strict rules here made the prompt claim "(not configured)" for
-    # tools the agent could actually call.
+    # storage UUID; builtins are __system__-only (ADR-0018), MCP keeps fork rank.
     if registry_tools:
         from config.tool_configuration_schema import tool_doc_tenant_rank
         from tools.tool_registry import ToolRegistry
@@ -121,7 +131,7 @@ async def build_tool_catalog_text(
 
     missing_after_registry = {
         tid
-        for tid in allowed_tool_ids
+        for tid in ordered_allow
         if tid not in tool_map and tid not in suppressed
     }
     storage_error = False
@@ -140,12 +150,15 @@ async def build_tool_catalog_text(
 
             from config.tool_configuration_schema import (
                 tool_doc_tenant_rank,
+                tool_doc_visible_for_tenant,
                 tool_wire_name_from_doc,
             )
 
             db_ranked: Dict[str, int] = {}
             for d in docs:
                 if not isinstance(d, dict) or not isinstance(d.get("_id"), str):
+                    continue
+                if not tool_doc_visible_for_tenant(d, tenant_id):
                     continue
                 tid = d["_id"]
                 if d.get("source") == "mcp_server":
@@ -186,7 +199,7 @@ async def build_tool_catalog_text(
 
     still_missing = [
         tid
-        for tid in allowed_tool_ids
+        for tid in ordered_allow
         if tid not in tool_map and tid not in suppressed
     ]
     if still_missing and storage and hasattr(storage, "get_tool_configuration"):
@@ -209,11 +222,14 @@ async def build_tool_catalog_text(
                     e,
                 )
             if isinstance(doc, dict):
-                tool_map[tid] = doc
+                from config.tool_configuration_schema import tool_doc_visible_for_tenant
+
+                if tool_doc_visible_for_tenant(doc, tenant_id):
+                    tool_map[tid] = doc
 
     unresolved = [
         tid
-        for tid in allowed_tool_ids
+        for tid in ordered_allow
         if tid not in tool_map and tid not in suppressed
     ]
     if unresolved and storage_error:
@@ -226,7 +242,7 @@ async def build_tool_catalog_text(
         return ""
 
     lines: List[str] = []
-    for tool_id in allowed_tool_ids:
+    for tool_id in ordered_allow:
         if tool_id in suppressed:
             continue
         doc = tool_map.get(tool_id)
@@ -246,6 +262,11 @@ async def build_tool_catalog_text(
                     tool_id,
                     e,
                 )
+            if isinstance(doc, dict):
+                from config.tool_configuration_schema import tool_doc_visible_for_tenant
+
+                if not tool_doc_visible_for_tenant(doc, tenant_id):
+                    doc = None
 
         if not doc:
             if storage_error:

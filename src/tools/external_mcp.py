@@ -1,7 +1,7 @@
 """External MCP client (discover/call/disconnect).
 
 Supports three transport modes:
-- stdio      — subprocess via official MCP SDK (local command or docker image)
+- stdio      — Docker container via official MCP SDK
 - http       — legacy JSON-RPC over HTTP POST
 - streamable-http — MCP Streamable HTTP via official SDK (POST + optional SSE, not legacy GET-only SSE)
 """
@@ -10,30 +10,232 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import os
 import shutil
 import tempfile
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
-from mcp import ClientSession, StdioServerParameters, types
+from mcp import ClientSession, StdioServerParameters
 from mcp.client.streamable_http import streamablehttp_client
-from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
 
-from tools.mcp_ascii_transport import ascii_mcp_http_client
+from telemetry.tool_call_logs import include_tool_call_message_id
+from utils.docker_registry import (
+    docker_env_without_registry_credentials,
+    platform_registry_credentials,
+    transfer_platform_image,
+)
+from tools.mcp_ascii_transport import (
+    REQUEST_TOO_LARGE_STATUS,
+    ascii_json_body,
+    ascii_mcp_http_client,
+)
+from tools.mcp_lean_jsonrpc import install_lean_mcp_client_parse, lean_stdio_client
+from tools.mcp_output_schema_check import (
+    OutputSchemaCheckSkipped,
+    check_tool_result,
+    tool_result_received,
+    wait_for_tool_call,
+)
+from tools.mcp_result_content import assemble_result, block_dicts, split_blocks
+from tools.mcp_tool_annotations import listed_annotations
 
 logger = logging.getLogger(__name__)
+logger.addFilter(include_tool_call_message_id)
+
+install_lean_mcp_client_parse()
+
+
+class _ChildProcessSchemaCheckSession(ClientSession):
+    # The SDK runs this check on the event loop, where one 6 MB answer froze the whole
+    # backend for ~21 s.
+    async def _validate_tool_result(self, name: str, result: Any) -> None:
+        # The server has answered: from here on, a call that runs out of time returns this result unchecked.
+        tool_result_received(result)
+        if name not in self._tool_output_schemas:
+            await self.list_tools()
+        if name not in self._tool_output_schemas:
+            logger.warning("Tool %s not listed by server, cannot validate any structured content", name)
+            return
+        output_schema = self._tool_output_schemas[name]
+        if output_schema is None:
+            return
+        if result.structuredContent is None:
+            raise RuntimeError(f"Tool {name} has an output schema but did not return structured content")
+        await check_tool_result(name, result, output_schema)
+
+
+def docker_mcp_cgroup_parent() -> str:
+    parent = os.environ.get("AppFactory_MCP_CGROUP_PARENT", "")
+    if parent:
+        if parent != "/docker/mcp":
+            raise RuntimeError(
+                "The Helm dind MCP memory budget requires cgroup /docker/mcp"
+            )
+        host = urlparse(os.environ.get("DOCKER_HOST", ""))
+        if (
+            os.environ.get("DOCKER_CONTEXT")
+            or host.scheme != "tcp"
+            or host.hostname not in {"localhost", "127.0.0.1", "::1"}
+        ):
+            raise RuntimeError(
+                "The Helm dind MCP memory budget requires a loopback Docker host "
+                "and no DOCKER_CONTEXT override"
+            )
+    return parent
+
 
 _AppFactory_MCP_IMAGE_PREFIX = "AppFactory-mcp/"
 
 
+class MCPDirectCommandDisabledError(ValueError):
+    pass
+
+
+def selects_direct_mcp_command(
+    *,
+    mode: str,
+    endpoint: str,
+    image: Optional[str],
+    command: Optional[str],
+) -> bool:
+    if mode not in ("stdio", "auto"):
+        return False
+    endpoint = (endpoint or "").strip()
+    image = (image or "").strip()
+    if not ((command or "").strip() or (endpoint and not image)):
+        return False
+    return (
+        mode == "stdio"
+        or bool(image)
+        or urlparse(endpoint).scheme not in ("http", "https")
+    )
+
+
+def validate_mcp_runtime_launch(
+    *,
+    tenant_id: str,
+    server_id: str,
+    mode: str,
+    endpoint: str,
+    image: Optional[str],
+    command: Optional[str],
+) -> None:
+    if not selects_direct_mcp_command(
+        mode=mode, endpoint=endpoint, image=image, command=command
+    ):
+        return
+    logger.warning(
+        "[EXTERNAL_MCP] [DIRECT_COMMAND_DENIED] tenant=%s server=%s mode=%s",
+        tenant_id,
+        server_id,
+        mode,
+    )
+    raise MCPDirectCommandDisabledError(
+        "Direct execution of external MCP commands on the backend is disabled. "
+        "Use an HTTP endpoint or a Docker image."
+    )
+
+
 class MCPDisconnectCleanupError(RuntimeError):
     """MCP session teardown failed; tool outcome may be unknown."""
+
+
+class MCPConnectRejectedError(ConnectionError):
+    """A 4xx answer to the connect other than 408 or 429, which mean "try later" and stay retriable."""
+
+    def __init__(self, server_id: str, url: str, response: httpx.Response, detail: str = "") -> None:
+        self.status_code = response.status_code
+        message = (
+            f"external MCP server {server_id!r} rejected the connect at {url}: "
+            f"HTTP {response.status_code} {response.reason_phrase}".rstrip()
+        )
+        super().__init__(f"{message}: {detail}" if detail else message)
+
+
+class MCPConnectFailedError(ConnectionError):
+    """The client's own label on a failed SDK connect, not a network signal: the retry
+    classifier skips it and decides by the causes it wraps."""
+
+
+_RETRIABLE_CONNECT_STATUSES = frozenset({408, 429})
+
+
+def _failure_chain(exc: BaseException):
+    seen: set[int] = set()
+    stack: list[Optional[BaseException]] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        stack.extend(getattr(current, "exceptions", ()) or ())
+        stack.append(current.__cause__ or current.__context__)
+
+
+def _leaf_failures(exc: BaseException) -> tuple[BaseException, ...]:
+    return tuple(getattr(exc, "exceptions", None) or (exc,))
+
+
+def _rejected_connect_failure(exc: BaseException) -> Optional[httpx.HTTPStatusError]:
+    for failure in _failure_chain(exc):
+        if isinstance(failure, httpx.HTTPStatusError):
+            status = failure.response.status_code
+            if 400 <= status < 500 and status not in _RETRIABLE_CONNECT_STATUSES:
+                return failure
+    return None
+
+
+def _try_later_connect_failure(exc: BaseException) -> Optional[BaseException]:
+    for failure in _failure_chain(exc):
+        if isinstance(failure, MCPConnectFailedError):
+            continue
+        if isinstance(failure, httpx.HTTPStatusError):
+            status = failure.response.status_code
+            if status >= 500 or status in _RETRIABLE_CONNECT_STATUSES:
+                return failure
+        elif isinstance(
+            failure,
+            (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError),
+        ):
+            return failure
+        elif isinstance(failure, (ConnectionError, TimeoutError)):
+            return failure
+    return None
+
+
+def connect_failure_is_retriable(exc: BaseException) -> bool:
+    """Retry when the network or the server said "try later"; stop when anything in the
+    chain said the request itself is wrong (a 4xx other than 408/429, a protocol error)."""
+    if any(isinstance(failure, (McpError, MCPConnectRejectedError)) for failure in _failure_chain(exc)):
+        return False
+    if _rejected_connect_failure(exc) is not None:
+        return False
+    return _try_later_connect_failure(exc) is not None
+
+
+def _answering_url(failure: BaseException, default: str) -> str:
+    # The token step talks to another host than the MCP endpoint; httpx keeps that URL on
+    # the error, except on a transport error raised before any request was built.
+    try:
+        return str(failure.request.url)
+    except (AttributeError, RuntimeError):
+        return default
+
+
+def _reasons(cause: BaseException, *, except_for: Optional[BaseException] = None) -> str:
+    return "; ".join(
+        str(leaf) or type(leaf).__name__
+        for leaf in _leaf_failures(cause)
+        if leaf is not except_for
+    )
 
 
 class MCPCallTimeoutError(TimeoutError):
@@ -52,6 +254,44 @@ class MCPCallTimeoutError(TimeoutError):
             f"external MCP tool {tool_name!r} on server {server_id!r} did not "
             f"respond within {timeout_seconds:g}s"
         )
+
+
+class MCPRequestTooLargeError(RuntimeError):
+    """The server answered a ``tools/call`` with HTTP 413, so it did not run it."""
+
+    def __init__(self, *, tool_name: str, server_id: str, request_bytes: int) -> None:
+        self.tool_name = tool_name
+        self.server_id = server_id
+        self.request_bytes = request_bytes
+        super().__init__(
+            f"external MCP server {server_id!r} refused {tool_name!r} as too large "
+            f"({request_bytes} bytes, HTTP {REQUEST_TOO_LARGE_STATUS})"
+        )
+
+
+def _refused_request_bytes(error_data: Any) -> Optional[int]:
+    if isinstance(error_data, dict) and error_data.get("http_status") == REQUEST_TOO_LARGE_STATUS:
+        size = error_data.get("request_bytes")
+        return size if isinstance(size, int) else 0
+    return None
+
+
+def _call_arguments(arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    # Strip None values so optional parameters use server-side defaults
+    # instead of triggering AttributeError inside MCP server implementations.
+    return {k: v for k, v in (arguments or {}).items() if v is not None}
+
+
+def tool_call_request_bytes(tool_name: str, arguments: Optional[Dict[str, Any]]) -> int:
+    message = {
+        "jsonrpc": "2.0",
+        # A fresh session's first call; a long-lived session's longer id adds a
+        # few bytes, which the server's own 413 still catches.
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool_name, "arguments": _call_arguments(arguments)},
+    }
+    return len(ascii_json_body(httpx.Request("POST", "http://mcp.invalid/", json=message).content))
 
 
 async def docker_image_exists_locally(
@@ -170,9 +410,6 @@ class ExternalMCPConfig:
     timeout_seconds: float = 30.0
     mode: str = "auto"           # auto | stdio | http | streamable-http
     command: Optional[str] = None
-    args: Optional[List[str]] = None
-    env: Optional[Dict[str, str]] = None
-    cwd: Optional[str] = None
     headers: Optional[Dict[str, str]] = None
     # Outbound auth for http / streamable-http, attached via httpx `auth=` (NOT frozen into
     # static headers) so an OAuth2 bearer refreshes and retries on 401. None for no auth and
@@ -233,16 +470,19 @@ class ExternalMCPClient:
                 e,
             )
 
-    async def _abort_stdio_connect_attempt(self) -> None:
-        """Release partial stdio stack and Docker auth tmpdir after a failed connect (no full disconnect)."""
+    async def _abort_connect_attempt(self) -> Optional[Exception]:
+        """Returns the exception that closing the partial stack raised, or None."""
+        failure: Optional[Exception] = None
         if self._exit_stack is not None:
             try:
                 await self._exit_stack.aclose()
-            except Exception:
-                pass
-            self._exit_stack = None
-            self._session = None
+            except Exception as exc:
+                failure = exc
+            finally:
+                self._exit_stack = None
+                self._session = None
         self._cleanup_tmp_docker_dir()
+        return failure
 
     # ------------------------------------------------------------------
     # Public API
@@ -269,12 +509,18 @@ class ExternalMCPClient:
 
         raise RuntimeError("External MCP client is not connected")
 
-    async def call_tool(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Call a tool on the external MCP server."""
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        *,
+        timeout_seconds: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """``timeout_seconds`` overrides the client's own timeout for this call: a
+        client kept by the managed-runtime cache was built with the startup timeout."""
         await self._ensure_connected()
-        # Strip None values so optional parameters use server-side defaults
-        # instead of triggering AttributeError inside MCP server implementations.
-        args = {k: v for k, v in (arguments or {}).items() if v is not None}
+        limit = timeout_seconds or self.config.timeout_seconds
+        args = _call_arguments(arguments)
 
         if self._mode in ("stdio", "streamable-http"):
             assert self._session is not None
@@ -283,20 +529,39 @@ class ExternalMCPClient:
             # background task and is lost as "Task exception was never retrieved", so the
             # run hangs until a manual stop. The caller releases the connection on error.
             try:
-                result = await asyncio.wait_for(
-                    self._session.call_tool(tool_name, arguments=args),
-                    timeout=self.config.timeout_seconds,
+                result = await wait_for_tool_call(self._session.call_tool(tool_name, arguments=args), limit)
+            except OutputSchemaCheckSkipped as skipped:
+                logger.warning(
+                    "[EXTERNAL_MCP] [SCHEMA_CHECK_SKIPPED] tenant=%s server=%s tool=%s — "
+                    "returning the result without its output schema check: %s",
+                    self.config.tenant_id,
+                    self.config.server_id,
+                    tool_name,
+                    skipped.reason,
                 )
+                return {
+                    **self._normalize_stdio_result(skipped.result),
+                    "output_schema_check_skipped": skipped.reason,
+                }
             except asyncio.TimeoutError as exc:
                 raise MCPCallTimeoutError(
                     tool_name=tool_name,
                     server_id=self.config.server_id,
-                    timeout_seconds=self.config.timeout_seconds,
+                    timeout_seconds=limit,
+                ) from exc
+            except McpError as exc:
+                refused = _refused_request_bytes(getattr(exc.error, "data", None))
+                if refused is None:
+                    raise
+                raise MCPRequestTooLargeError(
+                    tool_name=tool_name, server_id=self.config.server_id, request_bytes=refused
                 ) from exc
             return self._normalize_stdio_result(result)
 
         if self._mode == "http":
-            payload = await self._http_rpc("tools/call", {"name": tool_name, "arguments": args})
+            payload = await self._http_rpc(
+                "tools/call", {"name": tool_name, "arguments": args}, timeout=timeout_seconds
+            )
             return self._normalize_http_result(payload)
 
         raise RuntimeError("External MCP client is not connected")
@@ -440,99 +705,116 @@ class ExternalMCPClient:
                 else:
                     raise ValueError(f"Unsupported external MCP mode: {mode}")
             except asyncio.CancelledError as e:
-                # anyio's cancel scope can surface CancelledError while unwinding
-                # even when the remote side already accepted the request.  Only
-                # treat it as a connection failure when the session was never
-                # established (_mode is still None).  If _mode was already set
-                # (call-level cancel), let CancelledError propagate so callers
-                # preserve was_connected=True and set outcome_unknown correctly.
-                if self._mode is None:
-                    raise ConnectionError(
-                        f"external MCP server {self.config.server_id!r} is unreachable "
-                        f"at {self.config.endpoint}"
-                    ) from e
-                raise
+                # The SDK connects inside an anyio task group: a failed child cancels this task
+                # and the real error surfaces only when the stack closes, which also undoes
+                # those cancels. A cancel still pending after that is a Stop and must propagate.
+                failure = await self._abort_connect_attempt()
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                leaves = _leaf_failures(failure or e)
+                logger.error(
+                    "[EXTERNAL_MCP] [CONNECT_FAIL] transport=%s tenant=%s server=%s endpoint=%s "
+                    "phase=task_group errors=%s",
+                    mode,
+                    self.config.tenant_id,
+                    self.config.server_id,
+                    self.config.endpoint,
+                    "; ".join(f"{type(x).__name__}: {str(x)[:300]}" for x in leaves),
+                    exc_info=failure,
+                )
+                raise self._connect_error(failure or e) from (failure or e)
+            except Exception as e:
+                if _rejected_connect_failure(e) is None:
+                    raise
+                raise self._connect_error(e) from e
             self._lifecycle_task = asyncio.current_task()
 
-    async def _connect_stdio(self) -> None:
-        if self.config.image:
-            command = "docker"
-            raw_name = (self.config.stdio_docker_name or "").strip()
-            self._docker_stdio_container_name = raw_name or None
-            if self._docker_stdio_container_name:
-                await stdio_docker_remove_force(
-                    self._docker_stdio_container_name,
-                    phase="stale_before_run",
-                    log_tenant=self.config.tenant_id,
-                    log_server=self.config.server_id,
-                )
-            base_args: List[str] = ["run", "--rm", "-i"]
-            if self._docker_stdio_container_name:
-                base_args += ["--name", self._docker_stdio_container_name, "--label", "AppFactory.mcp.stdio=1"]
-            for k, v in (self.config.docker_env_vars or {}).items():
-                base_args += ["-e", f"{k}={v}"]
-            base_args.append(self.config.image)
-            if self.config.docker_cmd_args:
-                base_args += self.config.docker_cmd_args
-            args = base_args
-        else:
-            self._docker_stdio_container_name = None
-            command = self.config.command or self.config.endpoint
-            args = self.config.args or []
-
-        if not command:
-            raise ValueError("stdio mode requires either an image or a command/endpoint")
-
-        if self.config.image:
-            logger.info(
-                "[EXTERNAL_MCP] [STDIO_DOCKER] run tenant=%s server=%s image=%s container_name=%s",
-                self.config.tenant_id,
+    def _connect_error(self, cause: BaseException) -> ConnectionError:
+        rejected = _rejected_connect_failure(cause)
+        if rejected is not None:
+            return MCPConnectRejectedError(
                 self.config.server_id,
-                self.config.image,
-                self._docker_stdio_container_name or "(unnamed)",
+                _answering_url(rejected, self.config.endpoint),
+                rejected.response,
+                _reasons(cause, except_for=rejected),
             )
+        if connect_failure_is_retriable(cause):
+            signal = _try_later_connect_failure(cause)
+            message = (
+                f"external MCP server {self.config.server_id!r} is unreachable at "
+                f"{_answering_url(signal, self.config.endpoint)}"
+            )
+            reasons = _reasons(cause, except_for=signal)
+            return MCPConnectFailedError(f"{message}: {reasons}" if reasons else message)
+        return MCPConnectFailedError(
+            f"external MCP server {self.config.server_id!r} connect failed at "
+            f"{self.config.endpoint}: {_reasons(cause)}"
+        )
+
+    async def _connect_stdio(self) -> None:
+        image = (self.config.image or "").strip()
+        validate_mcp_runtime_launch(
+            tenant_id=self.config.tenant_id,
+            server_id=self.config.server_id,
+            mode="stdio",
+            endpoint=self.config.endpoint,
+            image=image,
+            command=self.config.command,
+        )
+        if not image:
+            raise ValueError("stdio MCP requires a Docker image")
+
+        cgroup_parent = docker_mcp_cgroup_parent()
+        self._docker_stdio_container_name = (self.config.stdio_docker_name or "").strip() or None
+        if self._docker_stdio_container_name:
+            await stdio_docker_remove_force(
+                self._docker_stdio_container_name,
+                phase="stale_before_run",
+                log_tenant=self.config.tenant_id,
+                log_server=self.config.server_id,
+            )
+        args = ["run", "--rm", "-i", "--pull=never"]
+        if cgroup_parent:
+            args += ["--cgroup-parent", cgroup_parent]
+        if self._docker_stdio_container_name:
+            args += ["--name", self._docker_stdio_container_name, "--label", "AppFactory.mcp.stdio=1"]
+        for k, v in (self.config.docker_env_vars or {}).items():
+            args += ["-e", f"{k}={v}"]
+        local_image = await self._docker_preflight(image)
+        args.extend(["--", local_image])
+        if self.config.docker_cmd_args:
+            args += self.config.docker_cmd_args
+
         logger.info(
-            "[EXTERNAL_MCP] tenant=%s server=%s stdio cmd=%s args=%s",
+            "[EXTERNAL_MCP] [STDIO_DOCKER] run tenant=%s server=%s image=%s container_name=%s",
             self.config.tenant_id,
             self.config.server_id,
-            command,
-            args,
+            image,
+            self._docker_stdio_container_name or "(unnamed)",
         )
-
-        if self.config.image:
-            await self._docker_preflight(self.config.image)
 
         self._exit_stack = AsyncExitStack()
-        run_env = self._docker_env or self.config.env
         server_params = StdioServerParameters(
-            command=command,
+            command="docker",
             args=args,
-            env=run_env,
-            cwd=self.config.cwd,
+            env=self._docker_env,
         )
         try:
-            read, write = await self._exit_stack.enter_async_context(stdio_client(server_params))
-            self._session = await self._exit_stack.enter_async_context(ClientSession(read, write))
+            read, write = await self._exit_stack.enter_async_context(lean_stdio_client(server_params))
+            self._session = await self._exit_stack.enter_async_context(_ChildProcessSchemaCheckSession(read, write))
             await asyncio.wait_for(self._session.initialize(), timeout=self.config.timeout_seconds)
         except FileNotFoundError as exc:
-            cmd = (command or "").strip().lower()
-            fname = (getattr(exc, "filename", None) or "").lower()
-            hint = ""
-            if cmd in ("npx", "node", "npm"):
-                hint = (
-                    " На образе API нет Node/npx — поставьте Node в контейнер backend или используйте "
-                    "MCP по HTTPS (url) / Docker image вместо command=npx."
-                )
-            elif cmd == "docker" or "docker" in fname:
-                hint = " Docker CLI недоступен процессу API (нет в PATH или нет сокета)."
             logger.error(
                 "[EXTERNAL_MCP] tenant=%s server=%s stdio executable missing: %s",
                 self.config.tenant_id,
                 self.config.server_id,
                 exc,
             )
-            await self._abort_stdio_connect_attempt()
-            raise RuntimeError(f"stdio MCP: программа не найдена ({exc.filename or exc}).{hint}") from exc
+            await self._abort_connect_attempt()
+            raise RuntimeError(
+                "stdio MCP: Docker CLI недоступен процессу API (нет в PATH или нет сокета)."
+            ) from exc
         except Exception as exc:
             logger.error(
                 "[EXTERNAL_MCP] [CONNECT_FAIL] transport=stdio tenant=%s server=%s "
@@ -544,7 +826,7 @@ class ExternalMCPClient:
                 str(exc)[:800],
                 exc_info=True,
             )
-            await self._abort_stdio_connect_attempt()
+            await self._abort_connect_attempt()
             raise
 
         self._mode = "stdio"
@@ -588,7 +870,7 @@ class ExternalMCPClient:
                     httpx_client_factory=ascii_mcp_http_client,
                 )
             )
-            self._session = await self._exit_stack.enter_async_context(ClientSession(read, write))
+            self._session = await self._exit_stack.enter_async_context(_ChildProcessSchemaCheckSession(read, write))
             await asyncio.wait_for(self._session.initialize(), timeout=timeout)
         except Exception as exc:
             logger.error(
@@ -614,11 +896,13 @@ class ExternalMCPClient:
 
     async def _connect_http(self) -> None:
         """Connect via legacy JSON-RPC over HTTP POST."""
-        timeout = httpx.Timeout(self.config.timeout_seconds)
-        self._http = httpx.AsyncClient(
-            timeout=timeout,
+        # The endpoint guard checks only the URL the tenant saved; a followed redirect
+        # would carry the tenant's headers to any host the server names.
+        self._http = ascii_mcp_http_client(
             headers=self.config.headers or {},
+            timeout=httpx.Timeout(self.config.timeout_seconds),
             auth=self.config.auth,
+            follow_redirects=False,
         )
         try:
             await self._http_rpc(
@@ -658,13 +942,14 @@ class ExternalMCPClient:
     # Docker helpers
     # ------------------------------------------------------------------
 
-    async def _docker_preflight(self, image: str) -> None:
-        """Verify Docker daemon reachability and pull the image."""
+    async def _docker_preflight(self, image: str) -> str:
+        docker_env = {**os.environ, **docker_env_without_registry_credentials()}
         try:
             proc = await asyncio.create_subprocess_exec(
                 "docker", "info",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                env=docker_env,
             )
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
             if proc.returncode != 0:
@@ -675,68 +960,44 @@ class ExternalMCPClient:
         except asyncio.TimeoutError:
             raise RuntimeError("Docker daemon timed out (docker info)")
 
-        first_segment = image.split("/")[0] if "/" in image else ""
-        is_private_registry = "." in first_segment or ":" in first_segment
-        image_host = first_segment if is_private_registry else ""
-
-        registry_user = os.environ.get("DEPLOY_AGENT_REGISTRY_USERNAME", "")
-        registry_pass = os.environ.get("DEPLOY_AGENT_REGISTRY_PASSWORD", "")
-
         self._tmp_docker_dir = tempfile.mkdtemp(prefix="AppFactory-docker-")
-        docker_env = {**os.environ, "DOCKER_CONFIG": self._tmp_docker_dir}
+        docker_env["DOCKER_CONFIG"] = self._tmp_docker_dir
 
         try:
-            await self._docker_preflight_inner(image, image_host, docker_env, registry_user, registry_pass)
+            # An empty config would make Docker auto-select the host credential helper.
+            (Path(self._tmp_docker_dir) / "config.json").write_text(
+                '{"auths":{"unused.invalid":{}}}', encoding="utf-8"
+            )
+            local_image = await self._docker_preflight_inner(image, docker_env)
             self._docker_env = docker_env
-        except Exception:
+            return local_image
+        except BaseException:
             self._cleanup_tmp_docker_dir()
             raise
 
     async def _docker_preflight_inner(
         self,
         image: str,
-        image_host: str,
         docker_env: Dict[str, str],
-        registry_user: str,
-        registry_pass: str,
-    ) -> None:
-        if image_host and registry_user and registry_pass:
-            logger.info("[EXTERNAL_MCP] docker login host=%s user=%s", image_host, registry_user)
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "docker", "login", image_host,
-                    "--username", registry_user,
-                    "--password-stdin",
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=docker_env,
-                )
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(input=registry_pass.encode()), timeout=30
-                )
-                out = (stdout + stderr).decode(errors="replace").strip()
-                if proc.returncode != 0:
-                    logger.error("[EXTERNAL_MCP] docker login failed (rc=%s): %s", proc.returncode, out)
-                    raise RuntimeError(f"docker login {image_host} failed: {out}")
-                logger.info("[EXTERNAL_MCP] docker login ok: %s", out[-200:])
-            except asyncio.TimeoutError:
-                raise RuntimeError(f"docker login {image_host} timed out")
-        else:
-            if not image_host:
-                logger.info("[EXTERNAL_MCP] Docker Hub image detected — skipping login")
-            else:
-                logger.warning(
-                    "[EXTERNAL_MCP] no registry credentials; image_host=%s user_set=%s",
-                    image_host, bool(registry_user),
-                )
-
+    ) -> str:
         if await docker_image_exists_locally(image, env=docker_env):
             logger.info(
                 "[EXTERNAL_MCP] image %s present locally — skipping pull",
                 image,
             )
-            return
+            return image
+
+        credentials = platform_registry_credentials(image)
+        if credentials:
+            result = await transfer_platform_image(
+                "pull", image, credentials, timeout=120, env=docker_env
+            )
+            local_image = result["stdout"].strip()
+            if result["exit_code"] != 0 or not local_image:
+                logger.error("[EXTERNAL_MCP] authenticated docker pull failed image=%s", image)
+                raise RuntimeError(result["stderr"].strip() or "Authenticated registry pull failed")
+            logger.info("[EXTERNAL_MCP] authenticated docker pull image=%s ok", image)
+            return local_image
 
         if image.startswith(_AppFactory_MCP_IMAGE_PREFIX):
             logger.warning(
@@ -746,7 +1007,7 @@ class ExternalMCPClient:
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                "docker", "pull", image,
+                "docker", "pull", "--", image,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 env=docker_env,
@@ -760,6 +1021,7 @@ class ExternalMCPClient:
                 )
                 raise RuntimeError(f"docker pull {image} failed: {stderr_text}")
             logger.info("[EXTERNAL_MCP] docker pull %s ok", image)
+            return image
         except asyncio.TimeoutError:
             raise RuntimeError(f"docker pull {image} timed out")
 
@@ -767,7 +1029,9 @@ class ExternalMCPClient:
     # HTTP JSON-RPC helpers
     # ------------------------------------------------------------------
 
-    async def _http_rpc(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    async def _http_rpc(
+        self, method: str, params: Dict[str, Any], *, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
         if self._http is None:
             raise RuntimeError("HTTP client is not initialized")
 
@@ -779,7 +1043,8 @@ class ExternalMCPClient:
             "params": params,
         }
         try:
-            response = await self._http.post(self.config.endpoint, json=req)
+            per_call = {} if timeout is None else {"timeout": timeout}
+            response = await self._http.post(self.config.endpoint, json=req, **per_call)
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             body_preview = ""
@@ -832,6 +1097,13 @@ class ExternalMCPClient:
                 self.config.endpoint,
                 repr(err)[:800],
             )
+            refused = _refused_request_bytes(err.get("data") if isinstance(err, dict) else None)
+            if refused is not None and method == "tools/call":
+                raise MCPRequestTooLargeError(
+                    tool_name=str(params.get("name")),
+                    server_id=self.config.server_id,
+                    request_bytes=refused,
+                )
             raise RuntimeError(f"MCP RPC error: {err}")
         result = data.get("result", {})
         if not isinstance(result, dict):
@@ -845,9 +1117,9 @@ class ExternalMCPClient:
     def _resolve_mode(self, mode: str, endpoint: str) -> str:
         if mode in ("stdio", "http", "streamable-http"):
             return mode
-        # auto-detect from endpoint scheme
-        parsed = urlparse(endpoint)
-        if parsed.scheme in ("http", "https"):
+        if (self.config.image or "").strip():
+            return "stdio"
+        if urlparse(endpoint).scheme in ("http", "https"):
             return "http"
         return "stdio"
 
@@ -857,21 +1129,34 @@ class ExternalMCPClient:
 
     def _tool_to_dict(self, tool: Any) -> Dict[str, Any]:
         schema = getattr(tool, "inputSchema", None)
-        return {
-            "name": getattr(tool, "name", ""),
-            "description": getattr(tool, "description", "") or "",
-            "schema": schema if isinstance(schema, dict) else None,
-            "mcp_server": self.config.server_id,
-        }
+        return self._with_annotations(
+            {
+                "name": getattr(tool, "name", ""),
+                "description": getattr(tool, "description", "") or "",
+                "schema": schema if isinstance(schema, dict) else None,
+                "mcp_server": self.config.server_id,
+            },
+            getattr(tool, "annotations", None),
+        )
 
     def _http_tool_to_dict(self, tool: Dict[str, Any]) -> Dict[str, Any]:
         schema = tool.get("inputSchema")
-        return {
-            "name": tool.get("name", ""),
-            "description": tool.get("description", "") or "",
-            "schema": schema if isinstance(schema, dict) else None,
-            "mcp_server": self.config.server_id,
-        }
+        return self._with_annotations(
+            {
+                "name": tool.get("name", ""),
+                "description": tool.get("description", "") or "",
+                "schema": schema if isinstance(schema, dict) else None,
+                "mcp_server": self.config.server_id,
+            },
+            tool.get("annotations"),
+        )
+
+    @staticmethod
+    def _with_annotations(tool: Dict[str, Any], annotations: Any) -> Dict[str, Any]:
+        hints = listed_annotations(annotations)
+        if hints:
+            tool["annotations"] = hints
+        return tool
 
     def _normalized_tool_status(self, raw: Any, text: str = "") -> Dict[str, Any]:
         if isinstance(raw, dict):
@@ -887,48 +1172,15 @@ class ExternalMCPClient:
         return {"status": "error", "isError": True, "error": message}
 
     def _normalize_stdio_result(self, result: Any) -> Dict[str, Any]:
-        text_parts: List[str] = []
-        raw_content = getattr(result, "content", None)
-        content_blocks = raw_content if isinstance(raw_content, list) else []
-
-        for block in content_blocks:
-            if isinstance(block, types.TextContent):
-                text_parts.append(block.text or "")
-            else:
-                text_parts.append(str(block))
-
-        text = "\n".join(text_parts).strip()
-        out = self._normalized_tool_status(result, text)
-        if text_parts:
-            out["text"] = text
-
+        texts, files, links = split_blocks(block_dicts(getattr(result, "content", None)))
+        status = self._normalized_tool_status(result, "\n".join(texts))
         structured = getattr(result, "structuredContent", None)
-        if isinstance(structured, dict):
-            out["data"] = structured
-        elif isinstance(structured, list):
-            out["data"] = structured
-        elif "text" in out:
-            try:
-                out["data"] = json.loads(out["text"])
-            except Exception:
-                pass
-
-        return out
+        return assemble_result(status, texts, files, links, structured)
 
     def _normalize_http_result(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        text = payload.get("text") if isinstance(payload.get("text"), str) else ""
-        content = payload.get("content")
-        if not text and isinstance(content, list):
-            text = "\n".join(
-                block["text"]
-                for block in content
-                if isinstance(block, dict) and isinstance(block.get("text"), str)
-            ).strip()
-        out = self._normalized_tool_status(payload, text)
-        if "structuredContent" in payload:
-            out["data"] = payload.get("structuredContent")
-        if "content" in payload:
-            out["content"] = payload.get("content")
-        if isinstance(payload.get("text"), str):
-            out["text"] = text
-        return out
+        texts, files, links = split_blocks(block_dicts(payload.get("content")))
+        if not texts and isinstance(payload.get("text"), str):
+            texts = [payload["text"]]
+        status = self._normalized_tool_status(payload, "\n".join(texts))
+        structured = payload.get("structuredContent")
+        return assemble_result(status, texts, files, links, structured)

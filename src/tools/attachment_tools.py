@@ -1,10 +1,9 @@
 """Agent tools for project user attachments.
 
 ``attachment_list`` is Mongo-only. ``attachment_view`` previews on the host
-(no sandbox): metadata always, text body when safe. ``attachment_fetch`` mints
-a presigned GET only after tenant+project ownership, then curls into
-``/tmp/AppFactory-files/attachments`` (outside /workdir). The URL never enters
-the tool result. Sandbox agents then use ``read`` on the returned path.
+(no sandbox): metadata always, text body when safe. ``attachment_fetch``
+copies authorized files to ``/tmp/AppFactory-files/attachments`` outside the
+project workspace. Sandbox agents use ``read`` on the returned path.
 """
 
 from __future__ import annotations
@@ -13,15 +12,20 @@ import re
 import base64
 import logging
 import os
-import shlex
 import uuid
 from copy import deepcopy
 from typing import Any, Dict, Optional
 
+from sandbox.s3_transfer import SandboxS3MissingError, SandboxS3TransferError
+from storage.attachment_source import ATTACHMENT_SOURCE_AGENT
 from storage.file_attachment_store import FileAttachmentStore
-from storage.file_blob_store import FileBlobStore
-from storage.file_upload_validation import check_upload_type
-from tools.archive_tools import _trailing_byte_count, _fetch_soft_error
+from storage.file_blob_store import FileBlobStore, presigned_tool_object_key
+from storage.file_upload_validation import normalize_content_type
+from tools.storage_download import (
+    expected_object_size,
+    sandbox_download_error,
+    sandbox_provision_lock_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +40,7 @@ ATTACHMENT_TOOL_IDS = (
 ATTACHMENT_FETCH_DIR = "/tmp/AppFactory-files/attachments"
 ATTACHMENT_PRESIGN_TTL_SECONDS = 6000
 _DENIED_ERROR = "unknown or inaccessible attachment_id"
-_STDERR_SNIPPET_MAX = 300
 DEFAULT_FETCH_TIMEOUT_SECONDS = 120.0
-_FETCH_TTL_SLACK_SECONDS = 60
 _FETCH_CEILING_FACTOR = 2
 _FETCH_CEILING_MARGIN_SECONDS = 60
 DEFAULT_READ_MAX_BYTES = 256 * 1024
@@ -59,6 +61,8 @@ _TEXT_EXTENSIONS = frozenset(
         ".txt",
         ".md",
         ".json",
+        ".geojson",
+        ".jsonl",
         ".yaml",
         ".yml",
         ".csv",
@@ -306,6 +310,8 @@ def _looks_text(content_type: str | None, filename: str | None) -> bool:
         return True
     if ct in ("application/json", "application/xml", "application/yaml", "application/x-yaml"):
         return True
+    if ct.endswith(("+json", "+xml", "+yaml")):
+        return True
     ext = os.path.splitext(str(filename or ""))[1].lower()
     return ext in _TEXT_EXTENSIONS
 
@@ -395,10 +401,32 @@ async def list_attachments(storage, project_id: Optional[str], tenant_id: Option
     return out
 
 
+_VISION_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _vision_image_type(content_type: str | None, filename: str | None) -> str | None:
+    """The MIME to show a model the file as an image under, or None. Models read only
+    these raster formats, so a declared SVG, TIFF or HEIC is not an image whatever its name."""
+    ct = (content_type or "").lower().split(";", 1)[0].strip()
+    if ct == "image/jpg":
+        ct = "image/jpeg"
+    if ct in _VISION_IMAGE_TYPES.values():
+        return ct
+    if ct.startswith("image/"):
+        return None
+    return _VISION_IMAGE_TYPES.get(os.path.splitext(str(filename or ""))[1].lower())
+
+
 def _view_kind(content_type: str | None, filename: str | None) -> str:
     ct = (content_type or "").lower().split(";", 1)[0].strip()
     ext = os.path.splitext(str(filename or ""))[1].lower()
-    if ct.startswith("image/") or ext in {".png", ".jpg", ".jpeg", ".gif", ".webp"}:
+    if _vision_image_type(content_type, filename):
         return "image"
     if (
         ext in {".pdf", ".docx", ".xlsx"}
@@ -419,16 +447,7 @@ def _image_view_max_bytes() -> int:
 
 
 def _image_data_url(content_type: str | None, filename: str | None, data: bytes) -> str:
-    ct = (content_type or "").lower().split(";", 1)[0].strip()
-    if not ct.startswith("image/"):
-        ext = os.path.splitext(str(filename or ""))[1].lower()
-        ct = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif": "image/gif",
-            ".webp": "image/webp",
-        }.get(ext, "application/octet-stream")
+    ct = _vision_image_type(content_type, filename) or "application/octet-stream"
     return f"data:{ct};base64,{base64.b64encode(data).decode('ascii')}"
 
 
@@ -604,17 +623,14 @@ async def fetch_attachment(
         except Exception as exc:
             logger.error("[ATTACH] fetch could not start a sandbox for %s: %s", project_id, exc)
             created = None
+        if locked := sandbox_provision_lock_error("attachment_fetch", created, project_id=project_id):
+            return locked
         if not (created or {}).get("environment_id"):
             return {
                 "status": "error",
                 "error": "attachment_fetch: could not start a sandbox for this project",
                 "error_type": "unavailable",
             }
-        try:
-            await container_manager.restore_container_from_context(project_id, storage)
-        except Exception as exc:
-            logger.warning("[ATTACH] fetch could not restore files for %s: %s", project_id, exc)
-
     try:
         head = await blob_store.head_blob(object_key)
     except Exception as exc:
@@ -623,46 +639,20 @@ async def fetch_attachment(
     if head is None:
         return _denied()
 
-    budget = _fetch_budget_seconds()
-    ttl = int(budget) * _FETCH_CEILING_FACTOR + _FETCH_TTL_SLACK_SECONDS
-    try:
-        url = await blob_store.presign_get(object_key, ttl)
-    except Exception as exc:
-        logger.error("[ATTACH] fetch presign failed attachment=%s: %s", attachment_id, exc)
-        return {"status": "error", "error": "attachment_fetch: failed to prepare the download", "error_type": "unavailable"}
-
     dest = f"{ATTACHMENT_FETCH_DIR}/{_dest_name(doc)}"
-    q = shlex.quote
-    command = (
-        f"mkdir -p {q(ATTACHMENT_FETCH_DIR)} && rm -f {q(dest)} && "
-        f"curl -fsSL --retry 3 --retry-max-time {int(budget)} "
-        f"--max-time {int(budget)} -o {q(dest)} {q(url)}; "
-        f"wc -c < {q(dest)} 2>/dev/null || echo 0"
-    )
-    exec_res = await container_manager.execute_in_container(project_id, command)
-    stderr = str((exec_res or {}).get("stderr") or "").replace(url, "<presigned-url>")[:_STDERR_SNIPPET_MAX]
-    downloaded = _trailing_byte_count(str((exec_res or {}).get("stdout") or ""))
-
-    if downloaded is None:
-        return _fetch_soft_error(
-            f"attachment_fetch: sandbox download produced no byte count: {stderr}",
-            exec_res,
+    try:
+        downloaded = await container_manager.fetch_storage_object(
+            project_id,
+            blob_store,
+            object_key,
+            dest,
+            expected_size=expected_object_size(head, doc.get("size_bytes")),
+            timeout_seconds=_fetch_budget_seconds(),
         )
-    if downloaded == 0:
-        return _fetch_soft_error(
-            f"attachment_fetch: sandbox download wrote no bytes: {stderr}",
-            exec_res,
-        )
-    expected = head.get("ContentLength") if isinstance(head, dict) else None
-    if not isinstance(expected, int) or isinstance(expected, bool) or expected <= 0:
-        expected = doc.get("size_bytes") if isinstance(doc.get("size_bytes"), int) else None
-    if expected is not None and downloaded != expected:
-        return _fetch_soft_error(
-            (
-                f"attachment_fetch: incomplete download — {downloaded} of {expected} bytes. {stderr}"
-            ),
-            exec_res,
-        )
+    except SandboxS3MissingError:
+        return _denied()
+    except SandboxS3TransferError as exc:
+        return sandbox_download_error("attachment_fetch", exc, project_id=project_id)
 
     logger.info("[ATTACH] fetch attachment=%s project=%s path=%s bytes=%s", attachment_id, project_id, dest, downloaded)
     return {
@@ -734,13 +724,17 @@ async def attachment_presign_get(
         }
 
     if head is None:
-        return _denied()
+        return {
+            "status": "error",
+            "code": "ARTIFACT_NOT_UPLOADED",
+            "error": (
+                f"attachment_presign_get: attachment {attachment_id} has no uploaded "
+                "content; the upload to it did not complete"
+            ),
+        }
 
     try:
-        url = await blob_store.presign_get(
-            object_key,
-            ttl,
-        )
+        url = await blob_store.presign_get(object_key, ttl, public=True)
     except Exception as exc:
         logger.error(
             "[ATTACH] presign GET failed attachment=%s: %s",
@@ -761,6 +755,47 @@ async def attachment_presign_get(
         "content_type": doc.get("content_type"),
         "size_bytes": head.get("ContentLength"),
     }
+
+async def presign_existing_put(
+    storage,
+    blob_store: FileBlobStore,
+    project_id: Optional[str],
+    tenant_id: Optional[str],
+    params: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Re-signs the stored object key with the stored content type; the caller cannot change either."""
+    attachment_id = (params or {}).get("attachment_id")
+    if not storage or not project_id or not tenant_id or not isinstance(attachment_id, str):
+        return _denied()
+    doc = await _store(storage, blob_store).get_user_attachment(
+        tenant_id=str(tenant_id),
+        project_id=str(project_id),
+        attachment_id=attachment_id,
+    )
+    if not doc or not doc.get("object_key") or not doc.get("content_type"):
+        return _denied()
+    if not blob_store.is_configured():
+        return {
+            "status": "error",
+            "error": "attachment_presign_put: object storage is not configured",
+        }
+    try:
+        url = await blob_store.presign_put(
+            doc["object_key"],
+            ATTACHMENT_PRESIGN_TTL_SECONDS,
+            content_type=doc["content_type"],
+            public=True,
+        )
+    except Exception as exc:
+        logger.error(
+            "[ATTACH] presign PUT again failed attachment=%s: %s", attachment_id, exc
+        )
+        return {
+            "status": "error",
+            "error": "attachment_presign_put: failed to prepare the upload",
+        }
+    return {"status": "success", "url": url}
+
 
 async def attachment_presign_put(
     storage,
@@ -804,8 +839,8 @@ async def attachment_presign_put(
             "error": "attachment_presign_put: object storage is not configured",
         }
     filename = uuid.uuid4().hex + "_" + filename
-    content_type = check_upload_type(filename, content_type)
-    object_key = f"presigned_tool/{tenant_id}/{project_id}/{directory}/{filename}"
+    content_type = normalize_content_type(content_type)
+    object_key = presigned_tool_object_key(tenant_id, project_id, directory, filename)
 
     ttl = ATTACHMENT_PRESIGN_TTL_SECONDS
 
@@ -814,6 +849,7 @@ async def attachment_presign_put(
             object_key,
             ttl,
             content_type=content_type,
+            public=True,
         )
     except Exception as exc:
         logger.error(
@@ -831,6 +867,7 @@ async def attachment_presign_put(
         filename=filename,
         content_type=content_type,
         object_key=object_key,
+        source=ATTACHMENT_SOURCE_AGENT,
     )
 
     return {

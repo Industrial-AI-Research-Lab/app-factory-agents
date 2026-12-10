@@ -1,31 +1,47 @@
-"""
-MCP Tool Executor
-
-Bridges ToolRegistry and Container-Use MCP server for actual tool execution.
-"""
-
 import asyncio
+import contextvars
 import logging
-import re
 import time
-from typing import Any, Dict, Optional, Set, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+from sandbox.session import (
+    SandboxListingError,
+    SandboxReadError,
+    SessionUnavailableError,
+    UnreadableName,
+    structured_session_unavailable_error,
+)
+from telemetry.tool_call_logs import include_tool_call_message_id
 from telemetry.tracer import get_tracer
 from tools.agent_allowed_tools import known_builtin_tool_ids
-from tools.external_call_outcome import log_raised_call, observed_call
+from tools.external_call_outcome import log_completed_call, log_raised_call
 from tools.external_mcp import (
     ExternalMCPClient,
     ExternalMCPConfig,
     MCPCallTimeoutError,
+    MCPDirectCommandDisabledError,
+    MCPRequestTooLargeError,
+    connect_failure_is_retriable,
     stdio_docker_container_name,
     stdio_docker_remove_force,
+    validate_mcp_runtime_launch,
 )
-from tools.mcp_runtime_scope import MCP_TENANT_SCOPE_PROJECT_ID
+from tools.mcp_request_cap import request_too_large
+from tools.mcp_runtime_scope import (
+    MCP_TENANT_SCOPE_PROJECT_ID,
+    load_startup_timeout_sibling_docs,
+    startup_timeout_seconds_across_tool_docs,
+    startup_timeout_seconds_from_runtime,
+)
 from tools.mcp_runtime_headers import runtime_headers_dict as _runtime_headers_dict
 from tools.mcp_auth import build_mcp_auth
+from tools.mcp_tool_annotations import declares_read_only
+from utils.project_paths import split_workspace_parent, workspace_path
 
 logger = logging.getLogger(__name__)
+logger.addFilter(include_tool_call_message_id)
 DEFAULT_EXTERNAL_MCP_IMAGE = "node:22-bookworm-slim"
 REMOTE_CONNECT_RETRY_DELAYS = (1.0, 3.0)
 
@@ -45,7 +61,7 @@ def _workspace_io_infra_fields(exc: BaseException) -> Dict[str, Any]:
     if isinstance(exc, RuntimeError) and (
         "Container not available" in str(exc) or "Not connected" in str(exc)
     ):
-        # Soft no-client / dead session: gate veto without hard-abort.
+        # Soft no-client / dead session: nothing ran, so this is not outcome_unknown.
         return {"error_type": InfraErrorType.UNAVAILABLE.value}
     return {"outcome_unknown": True}
 
@@ -57,7 +73,7 @@ def _container_mutation_error(path: str, result: Any) -> Optional[Dict[str, Any]
     terminal gate treats them as write recovery and clears unrecovered infra.
 
     Known soft refusals stay domain errors (no outcome_unknown): the sandbox said
-    no, so the agent may continue. outcome_unknown is reserved for raised
+    no, so nothing was written. outcome_unknown is reserved for raised
     exceptions where the side-effect is truly unknown (_mutation_exception_result).
     """
     if isinstance(result, dict) and (
@@ -80,6 +96,11 @@ def _container_mutation_error(path: str, result: Any) -> Optional[Dict[str, Any]
     return out
 
 
+def _extract_creator(params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    creator = params.get("_creator")
+    return creator if isinstance(creator, dict) else None
+
+
 def _mutation_exception_result(path: str, exc: BaseException) -> Dict[str, Any]:
     """Same typed infra labels as read/list when a write call raises."""
     out: Dict[str, Any] = {
@@ -96,6 +117,7 @@ def _external_tool_call_error_result(
     exc: BaseException,
     *,
     was_connected: bool,
+    read_only: bool = False,
     client: Optional[ExternalMCPClient] = None,
 ) -> Dict[str, Any]:
     """Connect failures stay retriable; call failures after connect are outcome_unknown.
@@ -103,8 +125,16 @@ def _external_tool_call_error_result(
     ``was_connected`` must be captured before ``disconnect()`` — cleanup clears ``client._mode``.
     Post-connect ``ConnectionError`` subclasses (BrokenPipe, ConnectionReset) are
     still outcome_unknown: the remote side may already have applied the write.
+    A tool that declares ``readOnlyHint`` has no write to double, so its failure
+    stays a plain error the agent may retry.
     """
     del client  # reserved for future diagnostics
+    if isinstance(exc, MCPRequestTooLargeError):
+        # The server refused before running it, so the outcome is known.
+        return {
+            **request_too_large(tool=tool_id, request_bytes=exc.request_bytes, limit_bytes=None),
+            "tool_id": tool_id,
+        }
     payload: Dict[str, Any] = {
         "status": "error",
         "error": str(exc) or f"{type(exc).__name__} (no message)",
@@ -113,18 +143,19 @@ def _external_tool_call_error_result(
     if isinstance(exc, MCPCallTimeoutError):
         payload["reason"] = "timeout"
         payload["error_type"] = "timeout"
-    if was_connected:
+    if was_connected and not read_only:
         # Connection torn down *after* a live session is not a safe retry signal.
         payload["outcome_unknown"] = True
     # Pre-connect (and any other non-connected) failure stays a plain retriable error.
     return payload
 
 # Tools that run without a project container: ask_human parks on a human,
-# archive_inspect/query are backend+S3 reads, and archive_fetch / attachment_fetch
-# provision the sandbox themselves — they need one, but on their own terms
-# (their own error wording, and inside their own long deadline rather than this
-# block's unbounded one). These skip both the "container execution disabled"
-# gate and the readiness/recovery block.
+# archive_inspect/query are backend+S3 reads, the presign tools only mint
+# storage URLs, and archive_fetch / attachment_fetch provision the sandbox
+# themselves — they need one, but on their own terms (their own error wording,
+# and inside their own long deadline rather than this block's unbounded one).
+# These skip the "container execution disabled" gate and the readiness/recovery
+# block.
 _CONTAINERLESS_TOOLS = frozenset({
     "ask_human",
     "archive_inspect",
@@ -133,9 +164,38 @@ _CONTAINERLESS_TOOLS = frozenset({
     "attachment_list",
     "attachment_view",
     "attachment_fetch",
+    "attachment_presign_get",
+    "attachment_presign_put",
     "tenant_artifact_list",
     "tenant_artifact_fetch",
+    "tavily_search",
 })
+
+# The fetch tools above still run commands in the sandbox, so only the rest
+# skip the container flood guard: a 40-file project legitimately presigns
+# 40 attachments within seconds.
+_SANDBOX_FREE_TOOLS = _CONTAINERLESS_TOOLS - {
+    "archive_fetch",
+    "attachment_fetch",
+    "tenant_artifact_fetch",
+}
+
+# The listings one tool call makes for its own walk (glob, stack detection, packing
+# a sandbox folder into an MCP package) are not a model looping, so the guard skips them.
+_fan_out: contextvars.ContextVar[bool] = contextvars.ContextVar("tool_call_fan_out", default=False)
+
+
+@contextmanager
+def fan_out_calls() -> Iterator[None]:
+    token = _fan_out.set(True)
+    try:
+        yield
+    finally:
+        _fan_out.reset(token)
+
+
+def in_fan_out_calls() -> bool:
+    return _fan_out.get()
 
 # Tools with no deadline at all: only ask_human, which legitimately waits on a
 # person. Everything else stays under the global cap; do not widen this set
@@ -146,11 +206,13 @@ _CONTAINERLESS_TOOLS = frozenset({
 # fire.
 _NO_OUTER_TIMEOUT_TOOLS = frozenset({"ask_human"})
 
-# Own their transport budget inside the handler (SDK wait_for). Outer 30s
-# wait_for would race and turn TimeoutError into an empty catch-all error.
-_INTERNAL_TRANSPORT_TIMEOUT_TOOLS = frozenset({"run_command"})
+# Command and paid-search handlers own their deadlines; a shorter outer cap
+# would cancel them before their result and journal write.
+_INTERNAL_TRANSPORT_TIMEOUT_TOOLS = frozenset({"run_command", "tavily_search"})
 
 RUN_COMMAND_TRANSPORT_TIMEOUT_SECONDS = 120.0
+
+TOOL_TIMEOUT_SECONDS = 30.0
 
 
 def _legacy_root_project_tenant_id(project_tenant: Optional[str]) -> str:
@@ -194,12 +256,6 @@ def _resolve_remote_mcp_endpoint(runtime: Dict[str, Any]) -> str:
 
 
 class MCPToolExecutor:
-    """
-    Executes tools via MCP (Container-Use).
-    
-    Routes tool calls from agents to appropriate container operations.
-    """
-    
     def __init__(self, container_manager, storage=None, external_mcp_manager=None,
                  message_store=None):
         self.container_manager = container_manager
@@ -236,13 +292,16 @@ class MCPToolExecutor:
             "attachment_fetch": self._handle_attachment_fetch,
             "attachment_presign_get": self._handle_attachment_presign_get,
             "attachment_presign_put": self._handle_attachment_presign_put,
+            "attachment_upload_from_sandbox": self._handle_attachment_upload_from_sandbox,
             "tenant_artifact_list": self._handle_tenant_artifact_list,
             "tenant_artifact_fetch": self._handle_tenant_artifact_fetch,
+            "tavily_search": self._handle_tavily_search,
         }
         # Read-side ArchiveStore; built on first archive_* call so deployments
         # that never spill pay nothing.
         self._archive_store = None
         self._file_blob_store = None
+        self._web_search_service = None
 
     @staticmethod
     def _runtime_scope_from_metadata(runtime: Dict[str, Any]) -> str:
@@ -458,10 +517,7 @@ class MCPToolExecutor:
         is_builtin_id = tool_id in known_builtin_tool_ids()
         # External MCP tools (source=mcp_server) may use remote HTTP and do not
         # need a local container — check them before the container_manager guard.
-        external_cfg = (
-            None if is_builtin_id
-            else await self._get_external_tool_config(tool_id, project_id)
-        )
+        external_cfg = await self.external_tool_config(tool_id, project_id)
         if external_cfg is not None:
             # Resolution ignores `enabled` (it must find disabled docs for admin
             # flows), so dispatch is where a disabled tool gets refused loudly.
@@ -473,7 +529,7 @@ class MCPToolExecutor:
                     "error": f"MCP tool '{tool_id}' is disabled",
                     "tool_id": tool_id,
                 }
-            started = time.monotonic()
+            monotonic_start = time.monotonic()
             try:
                 result = await self._execute_external_tool(
                     tool_id=tool_id,
@@ -482,9 +538,11 @@ class MCPToolExecutor:
                     tool_config=external_cfg,
                 )
             except Exception as error:
-                log_raised_call(project_id, tool_id, started, error)
+                log_raised_call(project_id, tool_id, monotonic_start, error)
                 raise
-            return observed_call(result, project_id, tool_id, started)
+            result = await self._store_result_files(result, project_id, tool_id)
+            log_completed_call(result, project_id, tool_id, monotonic_start)
+            return result
 
         # ask_human does not use container
         unscoped_mcp = (
@@ -532,38 +590,38 @@ class MCPToolExecutor:
         # Flood guard: short-circuit if this (project, tool) has exceeded the
         # allowed rate in the recent time window. This prevents infinite loops
         # (e.g., repeated list_files/run_command on an error path) from
-        # hammering container-use.
-        try:
-            key = f"{project_id}:{tool_id}"
-            now = time.time()
-            window = self._tool_call_window_seconds
-            limit = self._tool_call_limit
-            hist = self._tool_call_history.get(key) or []
-            # Drop entries older than the window
-            hist = [t for t in hist if now - t <= window]
-            hist.append(now)
-            self._tool_call_history[key] = hist
-            if len(hist) > limit:
-                logger.warning(
-                    "MCP tool flood guard triggered: project=%s tool=%s count=%s window=%ss",
-                    project_id,
-                    tool_id,
-                    len(hist),
-                    window,
-                )
-                base_err = {
-                    "status": "error",
-                    "error": "Tool flood guard: too many calls in a short window",
-                    "error_type": "unavailable",
-                    "tool_id": tool_id,
-                }
-                # For list_files, also return files: [] so BFS harvesters stop cleanly
-                if tool_id == "list_files":
-                    base_err["files"] = []
-                return base_err
-        except Exception:
-            # Flood guard must never break normal execution; if it fails, ignore.
-            pass
+        # hammering the sandbox.
+        if tool_id not in _SANDBOX_FREE_TOOLS and not _fan_out.get():
+            try:
+                key = f"{project_id}:{tool_id}"
+                now = time.time()
+                window = self._tool_call_window_seconds
+                limit = self._tool_call_limit
+                hist = self._tool_call_history.get(key) or []
+                hist = [t for t in hist if now - t <= window]
+                hist.append(now)
+                self._tool_call_history[key] = hist
+                if len(hist) > limit:
+                    logger.warning(
+                        "MCP tool flood guard triggered: project=%s tool=%s count=%s window=%ss",
+                        project_id,
+                        tool_id,
+                        len(hist),
+                        window,
+                    )
+                    base_err = {
+                        "status": "error",
+                        "error": "Tool flood guard: too many calls in a short window",
+                        "error_type": "unavailable",
+                        "tool_id": tool_id,
+                    }
+                    # For list_files, also return files: [] so BFS harvesters stop cleanly
+                    if tool_id == "list_files":
+                        base_err["files"] = []
+                    return base_err
+            except Exception:
+                # Flood guard must never break normal execution; if it fails, ignore.
+                pass
         
         # Ensure container is ready before invoking handler - attempt recovery if not.
         # Containerless tools skip this entirely: for ask_human (ADR-0010) a
@@ -578,16 +636,10 @@ class MCPToolExecutor:
                     project_id,
                     params,
                     tool_id,
-                    reason=(
-                        f"{tool_id}: MCP session unavailable after timeout recovery "
-                        f"({unavailable}); refusing further container calls"
-                    ),
+                    reason=unavailable,
                 )
             try:
                 status = await self.container_manager.get_container_status(project_id)
-                # get_container_status can return the preserved workspace's
-                # environment_id with no live session — branch on active, not on
-                # environment_id.
                 if not status.get("active"):
                     # Attempt to recover/bootstrap container before giving up
                     logger.info("[RECOVERY] Container not available for %s, attempting recovery...", project_id)
@@ -600,10 +652,7 @@ class MCPToolExecutor:
                                 project_id,
                                 params,
                                 tool_id,
-                                reason=(
-                                    f"{tool_id}: MCP session unavailable after timeout recovery "
-                                    f"({remade or 'unavailable'}); refusing further container calls"
-                                ),
+                                reason=remade or "unavailable",
                             )
                         if container.get("status") == "simulated" or not container.get("client"):
                             return {
@@ -612,12 +661,6 @@ class MCPToolExecutor:
                                 "error_type": "unavailable",
                                 "tool_id": tool_id,
                             }
-                        # Restore files from projects.context.artifacts to the new container
-                        if self.storage:
-                            restored = await self.container_manager.restore_container_from_context(
-                                project_id, self.storage
-                            )
-                            logger.info("[RECOVERY] Container recreated, restored %s files", restored)
                     except Exception as recovery_err:
                         logger.warning("[RECOVERY] Recovery attempt failed: %s", recovery_err)
                         return {
@@ -631,12 +674,12 @@ class MCPToolExecutor:
                 pass
         
         try:
+            safe_params = {k: v for k, v in params.items() if not k.startswith("_")}
             attributes = {
                 "tool.id": tool_id,
                 "project.id": project_id,
-                "params": params,
+                "params": safe_params,
                 "AppFactory.tool.execution_type": "mcp_container",
-                "AppFactory.tool.container_use": True,
                 "AppFactory.tool.category": self._get_tool_category(tool_id),
                 "AppFactory.tool.requires_container": True,
             }
@@ -652,7 +695,7 @@ class MCPToolExecutor:
                     req_preview: Dict[str, Any] = {
                         "tool": tool_id,
                         "project_id": project_id,
-                        "params": self._truncate_str(params, req_limit),
+                        "params": self._truncate_str(safe_params, req_limit),
                     }
                     self.tracer.add_event(span, "tool.request", req_preview)
                 except Exception:
@@ -663,25 +706,13 @@ class MCPToolExecutor:
                 if tool_id in _NO_OUTER_TIMEOUT_TOOLS:
                     result = await handler(project_id, params)
                 elif tool_id in _INTERNAL_TRANSPORT_TIMEOUT_TOOLS:
-                    from sandbox.command_lifecycle import CommandTransportTimeout
-
-                    try:
-                        result = await handler(project_id, params)
-                    except CommandTransportTimeout as exc:
-                        result = await self._on_run_command_transport_timeout(
-                            project_id, params, exc
-                        )
+                    result = await handler(project_id, params)
                 elif tool_id in (
                     "archive_fetch",
                     "archive_query",
                     "attachment_fetch",
                     "tenant_artifact_fetch",
                 ):
-                    # These need far longer than 30s, and each owns an internal
-                    # budget that covers only part of the call — curl cannot fire
-                    # if the sandbox stopped answering, and the scan budget never
-                    # sees the ownership lookup that precedes it. These deadlines
-                    # sit above the internal ones and cover the whole call.
                     from tools import archive_tools
                     from tools import attachment_tools
                     from tools import tenant_artifact_tools
@@ -724,7 +755,9 @@ class MCPToolExecutor:
                             "tool_id": tool_id,
                         }
                 else:
-                    result = await asyncio.wait_for(handler(project_id, params), timeout=30.0)
+                    result = await asyncio.wait_for(
+                        handler(project_id, params), timeout=TOOL_TIMEOUT_SECONDS
+                    )
 
                 logger.debug("Tool %s executed successfully", tool_id)
                 if span:
@@ -822,12 +855,15 @@ class MCPToolExecutor:
         # create_file is create-only: refuse to overwrite existing files.
         # This prevents agents from clobbering work from previous tasks without reading.
         try:
-            norm = str(path).strip().lstrip("./").rstrip("/")
-            parent = "."
-            name = norm
-            if "/" in norm:
-                parent, name = norm.rsplit("/", 1)
-            lf = await self.container_manager.list_files_in_container(project_id, parent or ".")
+            norm = workspace_path(str(path))
+        except ValueError as e:
+            return {"status": "error", "error": str(e), "path": path}
+
+        try:
+            parent, name = split_workspace_parent(norm)
+            lf = await self.container_manager.list_files_in_container(
+                project_id, parent
+            )
             for entry in lf or []:
                 if not isinstance(entry, str):
                     continue
@@ -849,8 +885,10 @@ class MCPToolExecutor:
         try:
             write = await self.container_manager.write_file_in_container(
                 project_id,
-                path,
+                norm,
                 content,
+                creator=_extract_creator(params),
+                run_id=params.get("_run_id"),
             )
         except TimeoutError:
             raise
@@ -877,15 +915,12 @@ class MCPToolExecutor:
         params: Dict[str, Any]
     ) -> Dict[str, Any]:
         """List files in container workspace."""
-        from sandbox.command_lifecycle import SessionUnavailableError
-
         path = params.get("path", ".")  # Default to current directory
         
         try:
             files = await self.container_manager.list_files_in_container(
                 project_id,
                 path,
-                storage=self.storage
             )
             
             return {
@@ -898,24 +933,29 @@ class MCPToolExecutor:
                 project_id,
                 params,
                 "list_files",
-                reason=(
-                    f"list_files: MCP session unavailable after timeout recovery "
-                    f"({e.reason}); refusing further container calls"
-                ),
+                reason=e.reason,
             )
         except TimeoutError:
             raise
+        except ValueError as e:
+            return {
+                "status": "error",
+                "error": str(e),
+                "path": path,
+                "files": [],
+            }
         except Exception as e:
-            from sandbox.mcp_client_sdk import SandboxListingError
-
             # Sandbox said the path is not a directory — domain, not infra.
             if isinstance(e, SandboxListingError):
-                return {
+                refused: Dict[str, Any] = {
                     "status": "error",
                     "error": str(e) or f"Could not list {path}",
                     "path": path,
                     "files": [],
                 }
+                if isinstance(e, UnreadableName):
+                    refused["unreadable_name"] = True
+                return refused
             # `files` stays so directory walkers still terminate, but claiming
             # success made "this path is unreachable" arrive as "this directory
             # is empty" — which a search then reports as "no matches found".
@@ -934,8 +974,6 @@ class MCPToolExecutor:
         params: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Read file from container."""
-        from sandbox.command_lifecycle import SessionUnavailableError
-
         path = params.get("path")
         
         if not path:
@@ -945,30 +983,33 @@ class MCPToolExecutor:
             content = await self.container_manager.read_file_from_container(
                 project_id,
                 path,
-                storage=self.storage
             )
         except SessionUnavailableError as e:
             return self._structured_session_unavailable(
                 project_id,
                 params,
                 "read_file",
-                reason=(
-                    f"read_file: MCP session unavailable after timeout recovery "
-                    f"({e.reason}); refusing further container calls"
-                ),
+                reason=e.reason,
             )
         except TimeoutError:
             raise
+        except ValueError as e:
+            return {
+                "status": "error",
+                "error": str(e),
+                "path": path,
+            }
         except Exception as e:
-            from sandbox.mcp_client_sdk import SandboxReadError
-
             # Sandbox refused the path — domain error, not an empty successful read.
             if isinstance(e, SandboxReadError):
-                return {
+                refused: Dict[str, Any] = {
                     "status": "error",
                     "error": str(e) or f"Could not read {path}",
                     "path": path,
                 }
+                if isinstance(e, UnreadableName):
+                    refused["unreadable_name"] = True
+                return refused
             out: Dict[str, Any] = {
                 "status": "error",
                 "error": str(e) or f"{type(e).__name__} (no message)",
@@ -1001,6 +1042,8 @@ class MCPToolExecutor:
                 project_id,
                 path,
                 content,
+                creator=_extract_creator(params),
+                run_id=params.get("_run_id"),
             )
         except TimeoutError:
             raise
@@ -1067,6 +1110,8 @@ class MCPToolExecutor:
                 search_text,
                 replace_text,
                 which_match,
+                creator=_extract_creator(params),
+                run_id=params.get("_run_id"),
             )
         except TimeoutError:
             raise
@@ -1090,7 +1135,6 @@ class MCPToolExecutor:
         *,
         reason: Optional[str] = None,
     ) -> Dict[str, Any]:
-        from sandbox.command_lifecycle import structured_session_unavailable_error
 
         return structured_session_unavailable_error(
             timeout_seconds=0.0,
@@ -1123,54 +1167,12 @@ class MCPToolExecutor:
             project_id,
             params,
             tool_id,
-            reason=result.get("stderr") or result.get("error") or None,
-        )
-
-    async def _on_run_command_transport_timeout(
-        self,
-        project_id: str,
-        params: Dict[str, Any],
-        exc: "CommandTransportTimeout",
-    ) -> Dict[str, Any]:
-        """Structured timeout + session recovery; never auto-retry the command."""
-        from sandbox.command_lifecycle import (
-            READY,
-            structured_session_unavailable_error,
-            structured_transport_timeout_error,
-        )
-        from sandbox.run_command_recovery import recover_session_after_timeout
-
-        env_id = getattr(exc, "environment_id", None)
-        recovery = await recover_session_after_timeout(
-            self.container_manager,
-            project_id,
-            environment_id=env_id,
-        )
-        timeout_seconds = float(getattr(exc, "timeout_seconds", 0) or 0)
-        if not recovery.get("ok"):
-            detail = recovery.get("error") or "recovery failed"
-            return structured_session_unavailable_error(
-                timeout_seconds=timeout_seconds,
-                project_id=project_id,
-                run_id=params.get("_run_id"),
-                tool_call_id=params.get("_tool_call_id"),
-                environment_id=recovery.get("environment_id") or env_id,
-                tool_id="run_command",
-                detail=(
-                    f"transport wait timed out after {timeout_seconds:g}s; "
-                    f"{detail}; workspace kept for review"
-                ),
-            )
-        return structured_transport_timeout_error(
-            timeout_seconds=timeout_seconds,
-            project_id=project_id,
-            run_id=params.get("_run_id"),
-            tool_call_id=params.get("_tool_call_id"),
-            environment_id=recovery.get("environment_id") or env_id,
-            tool_id="run_command",
-            session_state=recovery.get("session_state") or READY,
-            recovery_ok=True,
-            recovery_mode=str(recovery.get("recovery_mode") or "replace"),
+            reason=(
+                self.container_manager.session_unavailable_reason(project_id)
+                or result.get("stderr")
+                or result.get("error")
+                or None
+            ),
         )
 
     async def _handle_run_command(
@@ -1185,8 +1187,6 @@ class MCPToolExecutor:
         if not command:
             raise ValueError("Missing required param: command")
         
-        from sandbox.command_lifecycle import CommandTransportTimeout
-
         try:
             result = await self.container_manager.execute_in_container(
                 project_id,
@@ -1194,8 +1194,6 @@ class MCPToolExecutor:
                 cwd,
                 timeout_seconds=RUN_COMMAND_TRANSPORT_TIMEOUT_SECONDS,
             )
-        except CommandTransportTimeout:
-            raise
         except TimeoutError:
             raise
         except Exception as e:
@@ -1215,17 +1213,8 @@ class MCPToolExecutor:
         if refused:
             return refused
 
-        # Strip container-use commit/push footer from stdout/stderr if present to reduce noise in agent observations
-        try:
-            stdout_raw = result.get("stdout", "") or ""
-            stderr_raw = result.get("stderr", "") or ""
-            # Remove either single-line or split two-line footer variants by deleting lines that contain these phrases
-            footer_line_re = r"(?mi)^\s*(?:Any changes to the container workdir[^\n]*|and pushed to container-use/ remote[^\n]*)\s*$"
-            cleaned_stdout = re.sub(footer_line_re, "", stdout_raw).rstrip()
-            cleaned_stderr = re.sub(footer_line_re, "", stderr_raw).rstrip()
-        except Exception:
-            cleaned_stdout = result.get("stdout", "") or ""
-            cleaned_stderr = result.get("stderr", "") or ""
+        cleaned_stdout = (result.get("stdout", "") or "").rstrip()
+        cleaned_stderr = (result.get("stderr", "") or "").rstrip()
 
         exit_code = result.get("exit_code", -1)
         out: Dict[str, Any] = {
@@ -1249,6 +1238,15 @@ class MCPToolExecutor:
         elif result.get("outcome_unknown"):
             out["outcome_unknown"] = result["outcome_unknown"]
         return out
+
+    async def external_tool_config(
+        self, tool_id: str, project_id: str | None,
+    ) -> Optional[Dict[str, Any]]:
+        """The MCP registration a call to ``tool_id`` in this project routes to,
+        enabled or not; None for builtin ids and names without a registration."""
+        if tool_id in known_builtin_tool_ids():
+            return None
+        return await self._get_external_tool_config(tool_id, project_id)
 
     async def _lookup_mcp_tool_document(self, tool_id: str) -> Optional[Dict[str, Any]]:
         """Load MCP config by wire/public/storage id without tenant filter."""
@@ -1368,9 +1366,22 @@ class MCPToolExecutor:
         from tools.mcp_tool_ids import mcp_rpc_tool_name
 
         mcp_tool_name = mcp_rpc_tool_name(tool_config)
-        mode = (str(runtime.get("mode") or "auto")).strip().lower()
+        read_only = declares_read_only(tool_config)
+        mode = str(runtime.get("mode") or "").strip().lower() or "auto"
         command = (str(runtime.get("command") or "")).strip()
         tenant_for_runtime = _legacy_root_project_tenant_id(project_tenant)
+        try:
+            validate_mcp_runtime_launch(
+                tenant_id=tenant_for_runtime,
+                server_id=server_id,
+                mode=mode,
+                endpoint=str(runtime.get("endpoint") or ""),
+                image=image,
+                command=command,
+            )
+        except MCPDirectCommandDisabledError as exc:
+            return _external_tool_call_error_result(tool_id, exc, was_connected=False)
+
         is_remote_http = bool(remote_url and urlparse(remote_url).scheme in ("http", "https") and not image)
 
         # Remote HTTP/streamable endpoint: no local Docker runtime.
@@ -1384,6 +1395,7 @@ class MCPToolExecutor:
                 mcp_tool_name=mcp_tool_name,
                 project_tenant=project_tenant,
                 server_id=server_id,
+                read_only=read_only,
             )
 
         if not image and not command:
@@ -1395,55 +1407,8 @@ class MCPToolExecutor:
                 image,
             )
 
-        rscope = self._runtime_scope_from_metadata(runtime)
-        manager_project_id = self._manager_project_id_for_scope(rscope, project_id)
-        idle_timeout_param = runtime.get("idle_timeout_seconds", None)
-        if idle_timeout_param is not None:
-            try:
-                idle_timeout_param = float(idle_timeout_param)
-            except (TypeError, ValueError):
-                idle_timeout_param = None
-
-        # Local stdio runtime: always isolated per project.
-        # Even if runtime_scope is tenant, we clone stdio client for each project
-        # to guarantee "1 stdio = 1 client = 1 project".
-        if command and mode in ("stdio", "auto"):
-            timeout = float(runtime.get("timeout_seconds") or 60.0)
-            cache_key = self._stdio_cache_key(project_id, tenant_for_runtime, server_id)
-            client = self._local_stdio_clients.get(cache_key)
-            if client is None:
-                client = ExternalMCPClient(
-                    ExternalMCPConfig(
-                        server_id=server_id,
-                        endpoint="",
-                        tenant_id=tenant_for_runtime,
-                        mode="stdio",
-                        command=command,
-                        args=runtime.get("command_args") if isinstance(runtime.get("command_args"), list) else None,
-                        env=runtime.get("command_env") if isinstance(runtime.get("command_env"), dict) else None,
-                        timeout_seconds=timeout,
-                    )
-                )
-                self._local_stdio_clients[cache_key] = client
-            self._track_project_stdio_key(project_id, cache_key)
-            try:
-                result = await client.call_tool(mcp_tool_name, params)
-                return result if isinstance(result, dict) else {"status": "success", "data": result}
-            except Exception as e:
-                # Important: `disconnect()` clears `_mode` in real `ExternalMCPClient`,
-                # so capture "was connected" before cleanup.
-                # CancelledError is BaseException — left for runners (they know project cancel).
-                was_connected = client._mode is not None
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
-                self._local_stdio_clients.pop(cache_key, None)
-                return _external_tool_call_error_result(
-                    tool_id, e, was_connected=was_connected
-                )
-
         if image and mode in ("stdio", "auto"):
+            rscope = self._runtime_scope_from_metadata(runtime)
             docker_env_vars = runtime.get("docker_env_vars") if isinstance(runtime.get("docker_env_vars"), dict) else None
             docker_cmd_args = runtime.get("docker_cmd_args") if isinstance(runtime.get("docker_cmd_args"), list) else None
             timeout = float(runtime.get("timeout_seconds") or 60.0)
@@ -1522,7 +1487,7 @@ class MCPToolExecutor:
                     pass
                 self._local_stdio_clients.pop(cache_key, None)
                 return _external_tool_call_error_result(
-                    tool_id, e, was_connected=was_connected
+                    tool_id, e, was_connected=was_connected, read_only=read_only
                 )
 
         if not self.external_mcp_manager:
@@ -1536,32 +1501,127 @@ class MCPToolExecutor:
             return {
                 "status": "error",
                 "error": (
-                    "Configure metadata.external_mcp.image or metadata.external_mcp.command for local stdio runtimes "
+                    "Configure metadata.external_mcp.image for Docker runtimes "
                     "or metadata.external_mcp.endpoint for remote HTTP runtimes"
                 ),
                 "tool_id": tool_id,
             }
 
-        on_pc_raw = (str(runtime.get("on_project_complete") or "remove")).strip().lower()
-        on_project_complete = (
-            "stop_only" if on_pc_raw in ("stop_only", "stop", "soft") else "remove"
-        )
-        container_port = int(runtime.get("container_port", 8080))
-        endpoint_path = runtime.get("path", "/mcp")
-        runtime_mode = "streamable-http" if mode == "streamable-http" else "http"
-        logger.info(
-            "[EXTERNAL_MCP] [EXEC] tool_id=%s project_id=%s manager_project_id=%s "
-            "tenant_id=%s server_id=%s scope=%s on_project_complete=%s idle_timeout=%s",
-            tool_id,
-            project_id,
-            manager_project_id,
-            tenant_for_runtime,
-            server_id,
-            rscope,
-            on_project_complete,
-            idle_timeout_param,
-        )
+        manager_project_id = project_id
         try:
+            if not self.storage or not tenant_for_runtime:
+                return {
+                    "status": "error",
+                    "error": "MCP storage is required for Docker tool startup",
+                    "tool_id": tool_id,
+                }
+            try:
+                siblings = await load_startup_timeout_sibling_docs(
+                    self.storage, tenant_for_runtime, str(server_id).strip()
+                )
+            except Exception as e:
+                logger.warning(
+                    "[EXTERNAL_MCP] tenant=%s server=%s — sibling timeout lookup failed: %s",
+                    tenant_for_runtime,
+                    server_id,
+                    e,
+                )
+                return {
+                    "status": "error",
+                    "error": str(e) or f"{type(e).__name__} (no message)",
+                    "tool_id": tool_id,
+                }
+            tool_doc_id = str(tool_config.get("_id") or "").strip()
+            live_doc = next(
+                (
+                    doc
+                    for doc in siblings
+                    if str(doc.get("_id") or "").strip() == tool_doc_id
+                ),
+                None,
+            )
+            if live_doc is None:
+                return {
+                    "status": "error",
+                    "error": "tool configuration changed during the call",
+                    "tool_id": tool_id,
+                }
+            if not live_doc.get("enabled", True):
+                return {
+                    "status": "error",
+                    "error": f"MCP tool '{tool_id}' is disabled",
+                    "tool_id": tool_id,
+                }
+            live_meta = (
+                live_doc.get("metadata")
+                if isinstance(live_doc.get("metadata"), dict)
+                else {}
+            )
+            runtime = (
+                live_meta.get("external_mcp")
+                if isinstance(live_meta.get("external_mcp"), dict)
+                else {}
+            )
+            image = (str(runtime.get("image") or "")).strip()
+            command = (str(runtime.get("command") or "")).strip()
+            mode = str(runtime.get("mode") or "").strip().lower() or "auto"
+            try:
+                validate_mcp_runtime_launch(
+                    tenant_id=tenant_for_runtime,
+                    server_id=server_id,
+                    mode=mode,
+                    endpoint=str(runtime.get("endpoint") or ""),
+                    image=image,
+                    command=command,
+                )
+            except MCPDirectCommandDisabledError as exc:
+                return _external_tool_call_error_result(
+                    tool_id, exc, was_connected=False
+                )
+            if not image and not command:
+                image = await self._get_default_external_mcp_image()
+            if not image:
+                return {
+                    "status": "error",
+                    "error": (
+                        "Configure metadata.external_mcp.image for Docker runtimes "
+                        "or metadata.external_mcp.endpoint for remote HTTP runtimes"
+                    ),
+                    "tool_id": tool_id,
+                }
+            rscope = self._runtime_scope_from_metadata(runtime)
+            manager_project_id = self._manager_project_id_for_scope(rscope, project_id)
+            container_port = int(runtime.get("container_port", 8080))
+            endpoint_path = runtime.get("path", "/mcp")
+            runtime_mode = "streamable-http" if mode == "streamable-http" else "http"
+            idle_timeout_param = runtime.get("idle_timeout_seconds", None)
+            if idle_timeout_param is not None:
+                try:
+                    idle_timeout_param = float(idle_timeout_param)
+                except (TypeError, ValueError):
+                    idle_timeout_param = None
+            on_pc_raw = (str(runtime.get("on_project_complete") or "remove")).strip().lower()
+            on_project_complete = (
+                "stop_only" if on_pc_raw in ("stop_only", "stop", "soft") else "remove"
+            )
+            own_timeout = startup_timeout_seconds_from_runtime(runtime)
+            startup_timeout = (
+                max(own_timeout, startup_timeout_seconds_across_tool_docs(siblings))
+                if siblings
+                else own_timeout
+            )
+            logger.info(
+                "[EXTERNAL_MCP] [EXEC] tool_id=%s project_id=%s manager_project_id=%s "
+                "tenant_id=%s server_id=%s scope=%s on_project_complete=%s idle_timeout=%s",
+                tool_id,
+                project_id,
+                manager_project_id,
+                tenant_for_runtime,
+                server_id,
+                rscope,
+                on_project_complete,
+                idle_timeout_param,
+            )
             await self.external_mcp_manager.ensure_server(
                 project_id=manager_project_id,
                 server_id=server_id,
@@ -1570,6 +1630,7 @@ class MCPToolExecutor:
                 container_port=container_port,
                 endpoint_path=endpoint_path,
                 mode=runtime_mode,
+                startup_timeout_seconds=startup_timeout,
                 docker_env_vars=runtime.get("docker_env_vars") if isinstance(runtime.get("docker_env_vars"), dict) else None,
                 docker_cmd_args=runtime.get("docker_cmd_args") if isinstance(runtime.get("docker_cmd_args"), list) else None,
                 idle_timeout_seconds=idle_timeout_param,
@@ -1599,12 +1660,13 @@ class MCPToolExecutor:
                 server_id=server_id,
                 tool_name=mcp_tool_name,
                 arguments=params,
+                timeout_seconds=float(runtime.get("timeout_seconds") or 60.0),
             )
         except Exception as e:
             # ensure_server already connected the session; ConnectionError subclasses
             # after that are still outcome_unknown (BrokenPipe mid-response, etc.).
             return _external_tool_call_error_result(
-                tool_id, e, was_connected=True
+                tool_id, e, was_connected=True, read_only=read_only
             )
 
     async def _get_default_external_mcp_image(self) -> str:
@@ -1628,6 +1690,7 @@ class MCPToolExecutor:
         mcp_tool_name: str,
         project_tenant: str,
         server_id: str,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
         timeout = float(runtime.get("timeout_seconds") or 60.0)
         mode = (str(runtime.get("mode") or "http")).strip()
@@ -1645,25 +1708,41 @@ class MCPToolExecutor:
                 project_id, tool_id, remote_url, e,
             )
             return {"status": "error", "error": str(e), "tool_id": tool_id}
+        # All connect attempts share one timeout_seconds budget: a connect that used it up
+        # is not a blip worth retrying. The tool call itself still gets a full timeout_seconds.
+        connect_budget = timeout
+        deadline = time.monotonic() + timeout
         for retry_delay in (*REMOTE_CONNECT_RETRY_DELAYS, None):
             client = ExternalMCPClient(
                 ExternalMCPConfig(
                     server_id=server_id,
                     endpoint=remote_url,
                     tenant_id=tenant_remote,
-                    timeout_seconds=timeout,
+                    timeout_seconds=connect_budget,
                     mode=mode,
                     headers=headers,
                     auth=auth,
                 )
             )
             try:
-                raw = await client.call_tool(mcp_tool_name, params)
+                raw = await client.call_tool(mcp_tool_name, params, timeout_seconds=timeout)
                 if isinstance(raw, dict):
                     result = raw
                 else:
                     result = {"status": "success", "data": raw}
                 break
+            except asyncio.CancelledError:
+                try:
+                    await client.disconnect()
+                except Exception as cleanup_error:
+                    logger.warning(
+                        "[EXTERNAL_MCP] project=%s tool=%s remote_http=%s — disconnect failed during cancellation: %s",
+                        project_id,
+                        tool_id,
+                        remote_url,
+                        cleanup_error,
+                    )
+                raise
             except Exception as e:
                 logger.warning(
                     "[EXTERNAL_MCP] project=%s tool=%s remote_http=%s — call failed: %s",
@@ -1673,16 +1752,26 @@ class MCPToolExecutor:
                     e,
                 )
                 was_connected = client._mode is not None
-                # Connect-time ConnectionError has was_connected=False (retriable).
-                # Post-connect BrokenPipe/Reset still have was_connected=True.
                 try:
                     await client.disconnect()
                 except Exception:
                     pass
-                if was_connected or retry_delay is None:
+                remaining = deadline - time.monotonic()
+                if (
+                    was_connected
+                    or not connect_failure_is_retriable(e)
+                    or retry_delay is None
+                    or remaining <= retry_delay
+                ):
                     return _external_tool_call_error_result(
-                        tool_id, e, was_connected=was_connected
+                        tool_id, e, was_connected=was_connected, read_only=read_only
                     )
+                # A cancel that lands while the session opens reaches here as
+                # ConnectionError (the client reports it as unreachable); a
+                # stopped run must not reconnect and send the call after all.
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError()
+                connect_budget = remaining - retry_delay
                 logger.warning(
                     "[EXTERNAL_MCP] project=%s tool=%s remote_http=%s — session never opened, retrying in %.0fs",
                     project_id,
@@ -1777,6 +1866,41 @@ class MCPToolExecutor:
             self._file_blob_store = FileBlobStore.from_env()
         return self._file_blob_store
 
+    @property
+    def web_search_service(self):
+        if self._web_search_service is None:
+            from websearch.service import WebSearchService
+
+            self._web_search_service = WebSearchService(self.storage, self.file_blob_store)
+        return self._web_search_service
+
+    async def _handle_tavily_search(
+        self, project_id: str, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from websearch.agent_tool import tavily_search
+
+        try:
+            project = await self.storage.load_project(project_id)
+        except Exception as error:
+            logger.warning(
+                "[SPEND] project=%s tenant lookup failed: %s — search refused",
+                project_id,
+                error,
+            )
+            project = None
+        if not isinstance(project, dict):
+            return {
+                "status": "error",
+                "error": {
+                    "code": "SPEND_SCOPE_UNAVAILABLE",
+                    "message": "The project's tenant could not be read; nothing was searched",
+                },
+            }
+        tenant_id = _legacy_root_project_tenant_id(project.get("tenant_id"))
+        return await tavily_search(
+            self.web_search_service, project_id, tenant_id, params or {}
+        )
+
     def _attachment_scope(self, params: Dict[str, Any] | None) -> Dict[str, Any]:
         """Drop agent-supplied project_id/tenant_id — scope comes from the project doc."""
         return {
@@ -1814,6 +1938,22 @@ class MCPToolExecutor:
             self._attachment_scope(params),
         )
 
+    async def _store_result_files(
+        self, result: Any, project_id: str, tool_id: str
+    ) -> Any:
+        if not isinstance(result, dict) or not result.get("files"):
+            return result
+        from storage.file_attachment_store import FileAttachmentStore
+        from tools.mcp_result_files import store_result_files
+
+        return await store_result_files(
+            result,
+            attachments=FileAttachmentStore(self.storage, self.file_blob_store),
+            tenant_id=await self._get_project_tenant_id(project_id),
+            project_id=project_id,
+            tool_id=tool_id,
+        )
+
     async def _handle_attachment_presign_get(self, project_id: str, params: Dict[str, Any]) -> Dict[str, Any]:
         from tools import attachment_tools
 
@@ -1833,6 +1973,21 @@ class MCPToolExecutor:
         return await attachment_tools.attachment_presign_put(
             self.storage,
             self.file_blob_store,
+            project_id,
+            tenant_id,
+            self._attachment_scope(params),
+        )
+
+    async def _handle_attachment_upload_from_sandbox(
+        self, project_id: str, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from tools.sandbox_attachment_upload import upload_from_sandbox
+
+        tenant_id = await self._get_project_tenant_id(project_id)
+        return await upload_from_sandbox(
+            self.storage,
+            self.file_blob_store,
+            self.container_manager,
             project_id,
             tenant_id,
             self._attachment_scope(params),

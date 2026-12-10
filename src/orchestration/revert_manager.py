@@ -11,13 +11,39 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime
 import asyncio
 import logging
+import inspect
+import shlex
+import uuid
+from orchestration.revert_admission import reserve_revert_slot
 
-from context.shared_context import SharedContext
+from agents.tool_result_files import SAVED_RESULT_FIELDS, saved_result_path
+from context.shared_context import PROJECT_MODEL_OVERRIDES, SharedContext
 from schemas import EventSchema
 from storage.message_store import TOOL_LEDGER_TYPES
+from storage.project_slots import ProjectSlots
 from storage.snapshot_anchor import compute_target_sequence, snapshot_boundary
+from storage.terminal_transition import TerminalTransitionConflict
 
 logger = logging.getLogger(__name__)
+
+
+def _restored_workspace_fields(restored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    return dict((restored or {}).get("workspace") or {})
+
+
+def _keep_model_params(old_context, new_context) -> None:
+    # A revert stays on the same run, so its validated agent params still apply (else
+    # agents resend stored values validation dropped). They hold only for the run
+    # config and model settings they were checked with, which the saved context lacks.
+    validated = getattr(old_context, "_effective_agent_model_params", None)
+    if validated is not None:
+        setattr(new_context, "_effective_agent_model_params", validated)
+    for _, attribute in PROJECT_MODEL_OVERRIDES:
+        if hasattr(old_context, attribute):
+            setattr(new_context, attribute, getattr(old_context, attribute))
+    old_cache = getattr(old_context, "cache", None)
+    if isinstance(old_cache, dict) and old_cache.get("run_config"):
+        new_context.cache["run_config"] = old_cache["run_config"]
 
 
 class RevertManager:
@@ -52,7 +78,6 @@ class RevertManager:
         wait_for_task_completion_fn: Optional[callable] = None,
         timeout: float = 10.0,
     ) -> None:
-        """Cancel the active workflow and wait briefly before mutating restored state."""
         await cancel_project_fn(project_id, reason=reason)
         if not wait_for_task_completion_fn:
             return
@@ -60,11 +85,78 @@ class RevertManager:
         try:
             stopped = await wait_for_task_completion_fn(project_id, timeout=timeout)
             if not stopped:
-                logger.warning("[%s] Workflow task did not stop within %.1fs, proceeding with revert", log_tag, timeout)
+                logger.warning("[%s] project_id=%s old workflow still active after %.1fs", log_tag, project_id, timeout)
+                raise TimeoutError("Workflow is still stopping")
         except asyncio.CancelledError:
-            logger.info("[%s] Workflow task reported cancelled during revert wait", log_tag)
+            raise
+        except TimeoutError:
+            raise
         except Exception as e:
-            logger.warning("[%s] Error waiting for workflow task stop: %s", log_tag, e)
+            logger.warning("[%s] project_id=%s workflow join failed: %s", log_tag, project_id, e)
+            raise
+
+    async def _prepare_terminal_attempt_for_revert(
+        self, project_id: str, project_state: Dict, reserved_attempt: str | None = None
+    ) -> tuple[str, str, str, str] | None:
+        begin = getattr(self.storage, "begin_terminal_attempt", None)
+        if not inspect.iscoroutinefunction(begin):
+            return None
+        run_id = project_state.get("run_id")
+        if not run_id:
+            active = await self.storage.get_active_run(project_id)
+            run_id = (active or {}).get("run_id")
+        if not run_id:
+            raise TerminalTransitionConflict("Revert has no active run")
+        run = await self.storage.get_run(run_id)
+        if not run:
+            raise TerminalTransitionConflict("Revert run is missing")
+        attempt = reserved_attempt or str(uuid.uuid4())
+        slots = ProjectSlots(self.storage)
+        if reserved_attempt is None:
+            await slots.acquire(
+                project_id,
+                run_id,
+                attempt,
+                expected_attempt_id=run.get("terminal_attempt_id"),
+            )
+        claim = await slots.reservation(project_id, run_id, attempt)
+        intent = run.get("terminal_intent")
+        if intent:
+            committed = getattr(self.storage, "has_committed_terminal_transition", None)
+            already_committed = inspect.iscoroutinefunction(committed) and await committed(
+                project_id, run_id, intent["attempt_id"], intent["transition_id"]
+            )
+            if not already_committed:
+                await self.storage.finish_terminal_attempt(
+                    project_id,
+                    run_id,
+                    intent["attempt_id"],
+                    intent["status"],
+                    phase=intent["phase"],
+                    reason=intent.get("reason"),
+                    event_payload=(intent.get("event") or {}).get("data"),
+                )
+        expected = run.get("terminal_attempt_id")
+        if not expected:
+            expected = await self.storage.ensure_terminal_attempt(project_id, run_id)
+        project = await self.storage.load_project(project_id)
+        project_attempt = (project or {}).get("terminal_attempt_id")
+        if project_attempt not in (None, expected):
+            if run.get("terminal_previous_attempt_id") != project_attempt:
+                raise TerminalTransitionConflict("Revert attempt projections disagree")
+            await begin(project_id, run_id, project_attempt, expected)
+        await self.storage.set_run_resume_blocked(run_id, "revert_in_progress")
+        return run_id, expected, attempt, claim["reservation_id"]
+
+    async def _begin_terminal_attempt_after_revert(
+        self, project_id: str, prepared: tuple[str, str, str, str] | None
+    ) -> None:
+        if prepared is None:
+            return
+        run_id, expected, attempt, reservation_id = prepared
+        await self.storage.begin_terminal_attempt(
+            project_id, run_id, expected, attempt, reservation_id=reservation_id
+        )
 
     async def _clear_stale_resume_blocked_after_revert(
         self,
@@ -98,6 +190,86 @@ class RevertManager:
                 "[REVERT] project_id=%s run_id=%s clear resume_blocked failed: %s",
                 project_id,
                 run_id,
+                exc,
+            )
+
+    async def _release_owned_revert_resume_block(
+        self,
+        project_id: str,
+        project_state: Dict,
+    ) -> None:
+        """After cancel + refuse (no chat/file mutate): drop only revert_in_progress.
+
+        ``_stop_for_revert_holding_lock`` sets that marker before cancel. An early
+        probe/message miss must not leave resume permanently blocked — but must
+        not clear an unrelated A2A / abnormal terminal guard.
+        """
+        run_id = project_state.get("run_id")
+        run = None
+        try:
+            get_run = getattr(self.storage, "get_run", None)
+            if run_id and inspect.iscoroutinefunction(get_run):
+                run = await get_run(run_id)
+            if run is None:
+                active = await self.storage.get_active_run(project_id)
+                if active:
+                    run = active
+                    run_id = active.get("run_id") or run_id
+        except Exception as exc:
+            logger.warning(
+                "[REVERT] project_id=%s owned resume_block release skipped — "
+                "run lookup: %s",
+                project_id,
+                exc,
+            )
+            return
+        if not run_id or not run:
+            return
+        if run.get("resume_blocked_reason") != "revert_in_progress":
+            return
+        try:
+            await self.storage.clear_run_resume_blocked(run_id)
+            logger.info(
+                "[REVERT] project_id=%s run_id=%s released owned revert_in_progress "
+                "after refuse",
+                project_id,
+                run_id,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[REVERT] project_id=%s run_id=%s release owned resume_block "
+                "failed: %s",
+                project_id,
+                run_id,
+                exc,
+            )
+            return
+        await self._restore_run_running_after_revert(project_id, project_state)
+
+    async def _recover_after_cancel_refuse(
+        self,
+        project_id: str,
+        project_state: Dict,
+        reinstate_runtime_fn: Optional[callable] = None,
+    ) -> None:
+        """Cancel-then-refuse: clear owned Mongo block and uncancel in-memory runtime.
+
+        ``stop_for_revert`` sets ``sc._cancelled`` and cancels the token before the
+        probe. Durable resume clear alone is not enough — auction/phase still see
+        cancelled runtime until ``reinstate_runtime``.
+        """
+        await self._release_owned_revert_resume_block(project_id, project_state)
+        if not reinstate_runtime_fn:
+            return
+        sc = project_state.get("shared_context")
+        if sc is None:
+            return
+        try:
+            reinstate_runtime_fn(project_id, sc)
+        except Exception as exc:
+            logger.warning(
+                "[REVERT] project_id=%s reinstate_runtime after refuse failed: %s",
+                project_id,
                 exc,
             )
 
@@ -141,6 +313,17 @@ class RevertManager:
         project_id: str,
         project_state: Dict,
     ) -> None:
+        if inspect.iscoroutinefunction(
+            getattr(self.storage, "begin_terminal_attempt", None)
+        ):
+            run_id = project_state.get("run_id")
+            if not run_id:
+                active = await self.storage.get_active_run(project_id)
+                run_id = (active or {}).get("run_id")
+            if not run_id:
+                raise TerminalTransitionConflict("Reverted project has no active run")
+            await self.storage.clear_run_resume_blocked(run_id)
+            return
         await self._clear_stale_resume_blocked_after_revert(project_id, project_state)
         await self._restore_run_running_after_revert(project_id, project_state)
     
@@ -229,6 +412,7 @@ class RevertManager:
         logger.error("[%s] %s (project=%s)", log_tag, reason, project_id)
         return {"status": "failed", "error": reason}
 
+    @reserve_revert_slot
     async def revert_project(
         self,
         project_id: str,
@@ -238,6 +422,7 @@ class RevertManager:
         cancel_project_fn: callable,
         approval_manager,
         wait_for_task_completion_fn: Optional[callable] = None,
+        _reserved_attempt: str | None = None,
     ) -> Dict[str, Any]:
         """Revert project to a snapshot target."""
         # Resolve snapshot by ID or by tags (user_action default), fallback to baseline
@@ -319,6 +504,9 @@ class RevertManager:
             log_tag="REVERT",
             wait_for_task_completion_fn=wait_for_task_completion_fn,
         )
+        prepared_attempt = await self._prepare_terminal_attempt_for_revert(
+            project_id, project_state, _reserved_attempt
+        )
 
         # Restore
         try:
@@ -326,26 +514,23 @@ class RevertManager:
         except Exception:
             pass
 
-        await self.snapshot_manager.restore_snapshot(project_id, snap.get("id"))
+        workspace = _restored_workspace_fields(
+            await self.snapshot_manager.restore_snapshot(project_id, snap.get("id"))
+        )
 
         # Refresh in-memory SharedContext on the run checked above.
-        try:
-            sc = SharedContext(
-                project_id,
-                self.storage,
-                run_id=active_run_id,
-                message_store=self.message_store,
-            )
-            await sc.load_from_db()
-            project_state["shared_context"] = sc
-        except Exception:
-            pass
-        
-        # Reinstate runtime
-        try:
-            reinstate_runtime_fn(project_id, project_state["shared_context"])
-        except Exception:
-            pass
+        sc = SharedContext(
+            project_id,
+            self.storage,
+            run_id=active_run_id,
+            message_store=self.message_store,
+        )
+        await sc.load_from_db()
+        _keep_model_params(project_state.get("shared_context"), sc)
+        project_state["shared_context"] = sc
+
+        await self._begin_terminal_attempt_after_revert(project_id, prepared_attempt)
+        reinstate_runtime_fn(project_id, sc)
         
         # Phase comes straight from the snapshot — no string normalization.
         # The reverted FSM, once spawned by ensure_workflow_running, will
@@ -367,7 +552,8 @@ class RevertManager:
             })
             logger.info("[REVERT] restore.saved project_id=%s new_phase=%s", project_id, new_phase)
         except Exception:
-            pass
+            logger.exception("[REVERT] project_id=%s summary persist failed", project_id)
+            raise
         
         # Handle prefill from snapshot
         prefill = None
@@ -425,6 +611,7 @@ class RevertManager:
             "label": snap.get("label"),
             "tags": (snap.get("meta") or {}).get("tags"),
             "prefill_input": prefill,
+            **workspace,
         })
 
         # Re-seed the approval gate the user is rewinding past (ADR 0007).
@@ -441,8 +628,9 @@ class RevertManager:
         )
 
         await self._finalize_revert_durable_state(project_id, project_state)
-        return {"status": "ok", "snapshot": snap}
+        return {"status": "ok", "snapshot": snap, **workspace}
 
+    @reserve_revert_slot
     async def revert_to_user_message(
         self,
         project_id: str,
@@ -452,6 +640,7 @@ class RevertManager:
         cancel_project_fn: callable,
         approval_manager,
         wait_for_task_completion_fn: Optional[callable] = None,
+        _reserved_attempt: str | None = None,
     ) -> Dict[str, Any]:
         """Revert project to the state at a specific user message checkpoint."""
         revert_start_ts = datetime.utcnow().isoformat()
@@ -510,11 +699,11 @@ class RevertManager:
                 project_id, project_state.get("run_id"), reason, "REVERT_USER",
             )
 
-        # Every read-only refusal gate (missing snapshot, no active run, unsafe
-        # truncation) has passed — only NOW stop the workflow, right before the
-        # restore/truncate mutations. Cancelling any earlier killed the in-flight
-        # run for reverts we still went on to refuse (dominant on stale/legacy
-        # snapshots), leaving the project stopped-but-not-reverted.
+        # Read-only refusal gates above (missing snapshot, no active run, unsafe
+        # truncation) stay pre-cancel so a doomed refuse does not kill the run.
+        # Cancel/wait before the file-restore probe — same order as
+        # revert_to_message_sequence — so an in-flight save_file cannot invalidate
+        # a passing probe during the cancel window.
         await self._cancel_and_wait_for_workflow(
             project_id,
             cancel_project_fn,
@@ -523,9 +712,62 @@ class RevertManager:
             wait_for_task_completion_fn=wait_for_task_completion_fn,
         )
 
+        # Probe after cancel, before snapshot restore / truncation: incomplete
+        # must not mutate chat or sandbox while Mongo still holds future bodies.
+        meta = snap.get("meta") or {}
+        checkpoint_seq = meta.get("conversation_index", conversation_index)
+        run_id = project_state.get("run_id")
+        if self.artifact_store and self.message_store:
+            try:
+                probe = await self.artifact_store.restore_files_to_checkpoint(
+                    project_id, checkpoint_seq, run_id, dry_run=True
+                )
+            except Exception as e:
+                logger.warning(
+                    "[REVERT_USER] Failed to probe file restore: %s", e
+                )
+                await self._recover_after_cancel_refuse(
+                    project_id, project_state, reinstate_runtime_fn
+                )
+                raise
+            if probe.get("status") == "incomplete":
+                reason = probe.get("reason") or "no_revision_at_checkpoint"
+                logger.warning(
+                    "[REVERT_USER] project=%s checkpoint_seq=%s — abort before "
+                    "snapshot restore: restore incomplete (%s) failed_paths=%s",
+                    project_id,
+                    checkpoint_seq,
+                    reason,
+                    (probe.get("failed_paths") or [])[:10],
+                )
+                await self.event_emitter.emit(
+                    EventSchema.PROJECT_REVERT_FAILED,
+                    project_state.get("run_id"),
+                    {
+                        "project_id": project_id,
+                        "error": reason,
+                        "failed_paths": probe.get("failed_paths") or [],
+                        "timestamp": revert_start_ts,
+                    },
+                )
+                await self._recover_after_cancel_refuse(
+                    project_id, project_state, reinstate_runtime_fn
+                )
+                return {
+                    "status": "failed",
+                    "error": reason,
+                    "failed_paths": probe.get("failed_paths") or [],
+                }
+
+        prepared_attempt = await self._prepare_terminal_attempt_for_revert(
+            project_id, project_state, _reserved_attempt
+        )
+
         # Restore snapshot
         logger.info("[REVERT_USER] restore.begin project_id=%s snapshot_id=%s", project_id, snap.get("id"))
-        await self.snapshot_manager.restore_snapshot(project_id, snap.get("id"))
+        workspace = _restored_workspace_fields(
+            await self.snapshot_manager.restore_snapshot(project_id, snap.get("id"))
+        )
 
         # Refresh in-memory SharedContext on the run checked above.
         sc = SharedContext(
@@ -535,15 +777,14 @@ class RevertManager:
             message_store=self.message_store,
         )
         await sc.load_from_db()
+        _keep_model_params(project_state.get("shared_context"), sc)
         project_state["shared_context"] = sc
 
         # Truncate conversation
-        try:
-            await sc.truncate_conversation(before_index=conversation_index)
-        except Exception:
-            pass
+        await sc.truncate_conversation(before_index=conversation_index)
 
         # Reinstate runtime
+        await self._begin_terminal_attempt_after_revert(project_id, prepared_attempt)
         reinstate_runtime_fn(project_id, project_state["shared_context"])
 
         # Trim events and clear approvals
@@ -563,22 +804,48 @@ class RevertManager:
             pass
         
         # Note: delete_approvals removed - approvals are now in messages collection
-        
-        # Restore files to checkpoint (State Simplification 2.4.4)
+
         try:
             if self.artifact_store and self.message_store:
-                # Find the message sequence for this conversation_index
-                # Use the snapshot's conversation_index from meta
-                meta = snap.get("meta") or {}
-                checkpoint_seq = meta.get("conversation_index", conversation_index)
-                run_id = project_state.get("run_id")
-                await self.artifact_store.restore_files_to_checkpoint(
+                restore_result = await self.artifact_store.restore_files_to_checkpoint(
                     project_id, checkpoint_seq, run_id
                 )
-                logger.info(f"[REVERT] Files restored to checkpoint sequence {checkpoint_seq}")
+                logger.info(
+                    "[REVERT] Files restored to checkpoint sequence %s: %s",
+                    checkpoint_seq,
+                    restore_result,
+                )
+                if restore_result.get("status") == "incomplete":
+                    reason = (
+                        restore_result.get("reason") or "no_revision_at_checkpoint"
+                    )
+                    await self.event_emitter.emit(
+                        EventSchema.PROJECT_REVERT_FAILED,
+                        project_state.get("run_id"),
+                        {
+                            "project_id": project_id,
+                            "error": reason,
+                            "failed_paths": restore_result.get("failed_paths") or [],
+                            "timestamp": revert_start_ts,
+                        },
+                    )
+                    await self._finalize_revert_durable_state(
+                        project_id, project_state
+                    )
+                    return {
+                        "status": "failed",
+                        "error": reason,
+                        "failed_paths": restore_result.get("failed_paths") or [],
+                    }
+                file_workspace = await self._apply_file_restore_sandbox_ops(
+                    project_id, restore_result.get("sandbox_ops") or []
+                )
+                if file_workspace.get("workspace_restored") is False:
+                    workspace = {**workspace, **file_workspace}
         except Exception as e:
             logger.warning(f"[REVERT] Failed to restore files to checkpoint: {e}")
-        
+            raise
+
         # Clear in-memory pending approvals and cancel in messages collection
         approval_manager.clear_project_approvals(project_id)
         if self.message_store:
@@ -653,6 +920,7 @@ class RevertManager:
                 "label": snap.get("label"),
                 "tags": (snap.get("meta") or {}).get("tags"),
                 "prefill_input": prefill,
+                **workspace,
             },
         )
 
@@ -671,7 +939,7 @@ class RevertManager:
         )
 
         await self._finalize_revert_durable_state(project_id, project_state)
-        return {"status": "ok", "snapshot": snap}
+        return {"status": "ok", "snapshot": snap, **workspace}
 
     async def revert_to_latest_user_message(
         self,
@@ -681,9 +949,12 @@ class RevertManager:
         cancel_project_fn: callable,
         approval_manager,
         wait_for_task_completion_fn: Optional[callable] = None,
+        before_sequence: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Revert project to the most recent user_message checkpoint."""
-        snap = await self.storage.get_latest_user_snapshot(project_id)
+        """Revert project to the newest user_message checkpoint whose message is still in
+        the chat. A typed undo passes its own message's sequence: that message already has
+        a point, so only points taken before it count."""
+        snap = await self._newest_point_still_in_chat(project_id, before_sequence)
         if not snap:
             await self.event_emitter.emit(
                 EventSchema.PROJECT_REVERT_FAILED,
@@ -708,10 +979,41 @@ class RevertManager:
             wait_for_task_completion_fn=wait_for_task_completion_fn,
         )
 
+    async def latest_user_point(self, project_id: str) -> Optional[Dict[str, Any]]:
+        """The point revert_to_latest_user_message would restore now, without its context
+        copy; None when that revert would find none."""
+        point = await self._newest_point_still_in_chat(project_id, None)
+        if point is None:
+            return None
+        snap = await self.storage.get_user_snapshot_by_conversation_index(
+            project_id, int(point["meta"]["conversation_index"])
+        )
+        if snap:
+            snap.pop("context_state", None)
+        return snap
+
+    async def _newest_point_still_in_chat(
+        self, project_id: str, before_sequence: Optional[int]
+    ) -> Optional[Dict[str, Any]]:
+        # A revert deletes later messages but keeps their points; going back to one of
+        # those would bring back what that revert removed.
+        points = await self.storage.list_user_snapshots(project_id, before_sequence)
+        for point in points:
+            message_id = point.get("message_id")
+            if (
+                message_id
+                and self.message_store
+                and not await self.message_store.get_message_by_id(message_id)
+            ):
+                continue
+            return point
+        return None
+
     # =========================================================================
     # MESSAGE-BASED REVERT (Primary - State Simplification 2.4.4)
     # =========================================================================
     
+    @reserve_revert_slot
     async def revert_to_message_sequence(
         self,
         project_id: str,
@@ -721,6 +1023,7 @@ class RevertManager:
         approval_manager,
         reinstate_runtime_fn: Optional[callable] = None,
         wait_for_task_completion_fn: Optional[callable] = None,
+        _reserved_attempt: str | None = None,
     ) -> Dict[str, Any]:
         """
         Revert to a specific message sequence (PRIMARY revert method).
@@ -748,7 +1051,6 @@ class RevertManager:
             log_tag="REVERT_MSG",
             wait_for_task_completion_fn=wait_for_task_completion_fn,
         )
-        
         # Get the target message to determine type and prefill content
         target_message = None
         prefill = ""
@@ -781,7 +1083,60 @@ class RevertManager:
                 project_state.get("run_id"),
                 {"project_id": project_id, "error": f"Message sequence {target_sequence} not found", "timestamp": revert_start_ts},
             )
+            await self._recover_after_cancel_refuse(
+                project_id, project_state, reinstate_runtime_fn
+            )
             return {"status": "failed", "error": f"Message sequence {target_sequence} not found"}
+
+        # Probe restore before truncating chat: incomplete must not leave the
+        # UI claiming ok while messages are already gone.
+        run_id = project_state.get("run_id")
+        if self.artifact_store:
+            try:
+                probe = await self.artifact_store.restore_files_to_checkpoint(
+                    project_id, target_sequence, run_id, dry_run=True
+                )
+            except Exception as e:
+                logger.warning(f"[REVERT_MSG] Failed to probe file restore: {e}")
+                await self._recover_after_cancel_refuse(
+                    project_id, project_state, reinstate_runtime_fn
+                )
+                raise
+            if probe.get("status") == "incomplete":
+                reason = probe.get("reason") or "no_revision_at_checkpoint"
+                logger.warning(
+                    "[REVERT_MSG] project=%s sequence=%s — abort before message "
+                    "delete: restore incomplete (%s) failed_paths=%s",
+                    project_id,
+                    target_sequence,
+                    reason,
+                    (probe.get("failed_paths") or [])[:10],
+                )
+                await self.event_emitter.emit(
+                    EventSchema.PROJECT_REVERT_FAILED,
+                    project_state.get("run_id"),
+                    {
+                        "project_id": project_id,
+                        "error": reason,
+                        "failed_paths": probe.get("failed_paths") or [],
+                        "timestamp": revert_start_ts,
+                    },
+                )
+                await self._recover_after_cancel_refuse(
+                    project_id, project_state, reinstate_runtime_fn
+                )
+                return {
+                    "status": "failed",
+                    "error": reason,
+                    "failed_paths": probe.get("failed_paths") or [],
+                    "files_restored": False,
+                    "workspace_restored": False,
+                    "workspace_reason": reason,
+                }
+
+        prepared_attempt = await self._prepare_terminal_attempt_for_revert(
+            project_id, project_state, _reserved_attempt
+        )
 
         await self.event_emitter.emit(
             EventSchema.PROJECT_REVERTING,
@@ -795,9 +1150,6 @@ class RevertManager:
         
         logger.info(f"[REVERT_MSG] Starting revert project={project_id} target_sequence={target_sequence}")
 
-        # A revert starts a new attempt: drop the timeout lockout and the
-        # preserved workspace so the next tool call seeds a sandbox and restores
-        # the checkpoint from the DB.
         if self.container_manager is not None:
             try:
                 self.container_manager.clear_session_unavailable(project_id)
@@ -807,43 +1159,50 @@ class RevertManager:
                     project_id,
                     e,
                 )
-            try:
-                clear_preserved = getattr(
-                    self.container_manager, "clear_preserved_workspace", None
-                )
-                if clear_preserved is not None:
-                    clear_preserved(project_id)
-            except Exception as e:
-                logger.warning(
-                    "[REVERT_MSG] clear_preserved_workspace failed project=%s: %s",
-                    project_id,
-                    e,
-                )
-        
-        # 1. Delete messages from target sequence (including target - it goes to prefill)
-        # NOTE: Do NOT filter by run_id - revert should delete ALL messages from target
-        # regardless of which run they belong to
+
         deleted_count = 0
+        saved_results: Optional[List[str]] = []
         if self.message_store:
+            delete_run_id = prepared_attempt[0] if prepared_attempt else run_id
+            saved_results = await self._saved_tool_results(project_id, target_sequence, delete_run_id)
             try:
                 deleted_count = await self.message_store.delete_messages_after_sequence(
-                    project_id, target_sequence, include_target=True
+                    project_id, target_sequence, run_id=delete_run_id,
+                    include_target=True, all_workflow_runs=True,
                 )
                 logger.info(f"[REVERT_MSG] Deleted {deleted_count} messages from sequence {target_sequence}")
             except Exception as e:
                 logger.error(f"[REVERT_MSG] Failed to delete messages: {e}")
+                raise
         
-        # 2. Restore files to checkpoint
+        workspace = {"workspace_restored": True, "workspace_reason": None}
+        files_restored = True
         if self.artifact_store:
             try:
-                run_id = project_state.get("run_id")
                 restore_result = await self.artifact_store.restore_files_to_checkpoint(
                     project_id, target_sequence, run_id
                 )
                 logger.info(f"[REVERT_MSG] Files restored: {restore_result}")
+                if restore_result.get("status") == "incomplete":
+                    files_restored = False
+                    workspace = {
+                        "workspace_restored": False,
+                        "workspace_reason": restore_result.get("reason")
+                        or "no_revision_at_checkpoint",
+                    }
+                else:
+                    workspace = await self._apply_file_restore_sandbox_ops(
+                        project_id, restore_result.get("sandbox_ops") or []
+                    )
             except Exception as e:
                 logger.warning(f"[REVERT_MSG] Failed to restore files: {e}")
-        
+                raise
+        if saved_results is None or (
+            saved_results and not await self._remove_saved_tool_results(project_id, saved_results)
+        ):
+            if workspace.get("workspace_restored") is not False:
+                workspace = {"workspace_restored": False, "workspace_reason": "restore_failed"}
+
         # 3. Clear in-memory approvals and cancel in messages collection
         approval_manager.clear_project_approvals(project_id)
         if self.message_store:
@@ -886,8 +1245,10 @@ class RevertManager:
                         break
             except Exception as e:
                 logger.warning(f"[REVERT_MSG] Failed to scan remaining messages: {e}")
+                raise
 
         # 5. Update project state
+        await self._begin_terminal_attempt_after_revert(project_id, prepared_attempt)
         project_state["current_phase"] = target_phase
         project_state["status"] = "initialized"
 
@@ -904,20 +1265,21 @@ class RevertManager:
 
         logger.info(f"[REVERT_MSG] Completed revert project={project_id} phase={target_phase}")
 
+        if reinstate_runtime_fn:
+            sc = project_state.get("shared_context")
+            if sc:
+                reinstate_runtime_fn(project_id, sc)
+
         await self.event_emitter.emit(EventSchema.PROJECT_REVERTED, project_state.get("run_id"), {
             "project_id": project_id,
             "target_sequence": target_sequence,
             "deleted_messages": deleted_count,
             "new_phase": target_phase,
             "prefill_input": prefill,
+            "files_restored": files_restored,
+            **workspace,
             "timestamp": datetime.utcnow().isoformat(),  # For UI event filtering
         })
-
-        if reinstate_runtime_fn:
-            sc = project_state.get("shared_context")
-            if sc:
-                reinstate_runtime_fn(project_id, sc)
-                logger.info(f"[REVERT_MSG] Runtime reinstated for project={project_id}")
 
         # Re-seed the approval gate by flipping the preserved approval
         # row's status back to pending IN PLACE (ADR 0007). The original
@@ -931,13 +1293,153 @@ class RevertManager:
             )
 
         await self._finalize_revert_durable_state(project_id, project_state)
-        return {
+        out = {
             "status": "ok",
             "target_sequence": target_sequence,
             "deleted_messages": deleted_count,
             "new_phase": target_phase,
             "prefill_input": prefill,
+            "files_restored": files_restored,
+            **workspace,
         }
+        return out
+
+    async def _saved_tool_results(
+        self, project_id: str, target_sequence: int, run_id: Optional[str]
+    ) -> Optional[List[str]]:
+        """Files saved by the tool calls this revert deletes; None when unknown.
+
+        They are not file records, so the checkpoint restore never rewinds them."""
+        listing = getattr(self.message_store, "tool_results_after_sequence", None)
+        if listing is None:
+            return []
+        try:
+            results = await listing(
+                project_id, target_sequence, run_id=run_id,
+                include_target=True, all_workflow_runs=True, fields=SAVED_RESULT_FIELDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[REVERT_MSG] project=%s — could not list saved tool results: %s; "
+                "those saved after sequence %s stay in the sandbox",
+                project_id, exc, target_sequence,
+            )
+            return None
+        return sorted({path for path in map(saved_result_path, results) if path})
+
+    async def _remove_saved_tool_results(self, project_id: str, paths: List[str]) -> bool:
+        cm = self.container_manager
+        if cm is None:
+            logger.warning(
+                "[REVERT_MSG] project=%s — no sandbox manager; %d saved tool results stay",
+                project_id, len(paths),
+            )
+            return False
+        try:
+            result = await cm.execute_in_container(
+                project_id, "rm -f -- " + " ".join(shlex.quote(path) for path in paths)
+            )
+        except Exception as exc:
+            result = {"error": str(exc)}
+        if self._sandbox_op_ok(result):
+            logger.info("[REVERT_MSG] project=%s removed %d saved tool results", project_id, len(paths))
+            return True
+        logger.warning(
+            "[REVERT_MSG] project=%s — saved tool results not removed: %s",
+            project_id, (result or {}).get("stderr") or (result or {}).get("error"),
+        )
+        return False
+
+    @staticmethod
+    def _sandbox_op_ok(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return True
+        if result.get("error") or result.get("error_type"):
+            return False
+        if "status" in result and result.get("status") not in (
+            "success",
+            "ok",
+            "simulated",
+        ):
+            return False
+        if "exit_code" in result and int(result.get("exit_code", 1)) != 0:
+            return False
+        return True
+
+    async def _apply_file_restore_sandbox_ops(
+        self,
+        project_id: str,
+        sandbox_ops: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if not sandbox_ops:
+            return {"workspace_restored": True, "workspace_reason": None}
+        cm = self.container_manager
+        if cm is None:
+            return {"workspace_restored": False, "workspace_reason": "no_checkpoint"}
+        try:
+            any_failed = False
+            for op in sandbox_ops:
+                path = op.get("path")
+                if not path:
+                    continue
+                action = op.get("action")
+                if action == "deleted":
+                    result = await cm.delete_file_in_container(
+                        project_id, path, sync_to_db=False
+                    )
+                    if not self._sandbox_op_ok(result):
+                        logger.warning(
+                            "[REVERT_MSG] sandbox delete failed project=%s "
+                            "path=%s result=%s",
+                            project_id,
+                            path,
+                            result,
+                        )
+                        any_failed = True
+                elif action == "rewound":
+                    if op.get("spilled"):
+                        # Spilled content is not downloaded here, and /recover only
+                        # reattaches an open sandbox, so this file stays unrestored.
+                        # Later ops still run, or the sandbox would lag the restored DB.
+                        logger.warning(
+                            "[REVERT_MSG] spilled rewind not written to sandbox "
+                            "project=%s path=%s",
+                            project_id,
+                            path,
+                        )
+                        any_failed = True
+                        continue
+                    content = op.get("content")
+                    if content is None:
+                        content = ""
+                    result = await cm.write_file_in_container(
+                        project_id,
+                        path,
+                        content,
+                        sync_to_db=False,
+                    )
+                    if not self._sandbox_op_ok(result):
+                        logger.warning(
+                            "[REVERT_MSG] sandbox write failed project=%s "
+                            "path=%s result=%s",
+                            project_id,
+                            path,
+                            result,
+                        )
+                        any_failed = True
+            if any_failed:
+                return {
+                    "workspace_restored": False,
+                    "workspace_reason": "restore_failed",
+                }
+            return {"workspace_restored": True, "workspace_reason": None}
+        except Exception as exc:
+            logger.warning(
+                "[REVERT_MSG] sandbox file restore failed project=%s: %s",
+                project_id,
+                exc,
+            )
+            return {"workspace_restored": False, "workspace_reason": "restore_failed"}
 
     async def _reseed_approval_from_message(
         self,
@@ -1017,9 +1519,13 @@ class RevertManager:
         approval_manager,
         snapshot: Dict[str, Any],
     ) -> None:
-        """Scan the message store for the latest approval row created at
-        or before the snapshot time, and flip-back via
-        `_reseed_approval_from_message` (ADR 0007).
+        """Flip back via `_reseed_approval_from_message` (ADR 0007) the card
+        a user-action point records: the card an approve, reject or refine
+        was made on, or the card pending when a chat message was sent; none
+        when it records none. Points without `action` predate that record
+        and were taken only at card decisions and the first prompt, so for
+        them scan the message store for the latest approval row created at
+        or before the snapshot time.
 
         Snapshot reverts DO call `truncate_conversation` upstream
         (`revert_to_user_message` unconditionally; `revert_project` only
@@ -1029,7 +1535,7 @@ class RevertManager:
         created_at bound is the load-bearing filter that prevents
         resurrecting a gate the user was never at.
 
-        No-op when message_store is absent, snapshot.created_at is
+        No-op when message_store is absent, an older point's created_at is
         missing (refuses rather than picking blind — see body for
         rationale), or no qualifying row exists (e.g., reverting to a
         `project_started` snapshot before any gate was created — project
@@ -1043,6 +1549,33 @@ class RevertManager:
             )
         except Exception as e:
             logger.warning("[REVERT] Failed to read messages for re-seed: %s", e)
+            return
+
+        if snapshot.get("action"):
+            # Not the scan below nor the run's step: both can name a card approved or
+            # cancelled before a later chat message.
+            waiting = snapshot.get("approval_id")
+            if not waiting:
+                return
+            card = next(
+                (
+                    msg for msg in messages or []
+                    if msg.get("type") == "approval"
+                    and (msg.get("data") or {}).get("approval_id") == waiting
+                ),
+                None,
+            )
+            if card is None:
+                logger.warning(
+                    "[REVERT] approval.reseed_skipped project_id=%s approval_id=%s "
+                    "reason=card_not_in_chat",
+                    project_id,
+                    waiting,
+                )
+                return
+            await self._reseed_approval_from_message(
+                project_id, project_state, approval_manager, card
+            )
             return
 
         snap_created = snapshot.get("created_at") if isinstance(snapshot, dict) else None

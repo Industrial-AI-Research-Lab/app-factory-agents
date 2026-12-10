@@ -83,6 +83,27 @@ def _summarize(
     if reason == "workflow_max_iterations":
         return f"The run hit its step limit before finishing (stopped at {step})."
 
+    if reason in ("map_items_failed", "map_retry_limit_exhausted"):
+        base = _map_items_sentence(result, step)
+        if reason == "map_retry_limit_exhausted":
+            return base + " The run stopped after the retry limit."
+        return base + " The run stopped; the finished items are kept for the next attempt."
+    node_type = result.get("node_type")
+    if node_type == "map":
+        return f"A map step ({step}) could not start, so the run stopped."
+    if node_type == "tool":
+        if result.get("outcome_unknown"):
+            return (
+                f"An external tool step ({step}) did not report whether it finished, "
+                "so the run stopped rather than repeat it."
+            )
+        return f"An external tool step ({step}) failed, so the run stopped."
+
+    if error_type == "workflow_approval_unavailable":
+        return (
+            f"The approved review behind {step} could not be loaded, "
+            "so the run stopped before the next step."
+        )
     if error_type in _HUMAN_BY_ERROR_TYPE:
         return _HUMAN_BY_ERROR_TYPE[error_type]
     if error_type == "execution_failed":
@@ -93,6 +114,13 @@ def _summarize(
         return f"An external agent step ({step}) failed, so the run stopped."
 
     return "The run failed unexpectedly. Open Details for the technical error."
+
+
+def _map_items_sentence(result: Dict[str, Any], step: str) -> str:
+    failed, items = result.get("failed"), result.get("items")
+    if isinstance(failed, list) and isinstance(items, list) and items:
+        return f"A map step ({step}) could not finish {len(failed)} of {len(items)} items."
+    return f"A map step ({step}) could not finish all of its items."
 
 
 def _validator_shape_sentence(result: Dict[str, Any], step: str) -> str:

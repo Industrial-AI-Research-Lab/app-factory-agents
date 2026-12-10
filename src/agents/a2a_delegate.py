@@ -20,11 +20,10 @@ from typing import Any, Dict, List, Optional
 from integrations import A2AClientFactory
 from integrations.a2a_artifacts import (
     a2a_artifact_scope,
-    a2a_artifact_to_files,
     a2a_response_text,
-    dedupe_a2a_path,
     merge_a2a_artifact_update,
 )
+from integrations.a2a_outputs import save_a2a_outputs
 from integrations.a2a_params import A2AParamExtractionError, extract_extension_dataparts
 from integrations.a2a_output_modes import A2AOutputModeError
 from integrations.a2a_contracts import A2AContractError
@@ -46,6 +45,21 @@ _NON_COMPLETED_STATES = {
     "TASK_STATE_FAILED": ("a2a_failed", "A2A task explicitly failed"),
     "TASK_STATE_CANCELED": ("a2a_canceled", "A2A task was cancelled"),
 }
+
+
+async def _file_store(storage: Any, message_store: Any, server_name: str) -> Optional[ArtifactStore]:
+    # save_file needs message_store to claim a checkpoint slot; a store built
+    # without it raises on every write.
+    try:
+        store = ArtifactStore(storage, message_store=message_store)
+        await store.initialize()
+    except Exception as exc:
+        logger.warning(
+            "[A2A_DELEGATE] target=%s — file store unavailable: %s; outputs get no file records",
+            server_name, exc,
+        )
+        return None
+    return store
 
 
 def _error(server_name: str, error_type: str, error: str) -> Dict[str, Any]:
@@ -75,18 +89,20 @@ async def delegate_to_a2a_agent(
     delegation_id: Optional[str] = None,
     artifact_store: Optional[ArtifactStore] = None,
     message_store: Any = None,
+    container_manager: Any = None,
 ) -> Dict[str, Any]:
     """Delegate ``instruction`` to the external a2a ``server`` and return a tool result.
 
     ``server`` is the resolved a2a server document (``_id``, ``name``,
     ``cached_agent_card_summary``). ``delegation_id`` scopes saved artifacts so two
-    delegations in one run don't clobber each other's files. When ``artifact_store`` is
-    not supplied, one is built as ``ArtifactStore(storage, message_store=message_store)`` —
-    ``message_store`` is mandatory for ``save_file`` to claim a checkpoint slot, so without
-    it every artifact would silently fail to persist. Terminal COMPLETED returns
+    delegations in one run don't clobber each other's files. Each artifact file is written
+    to the project's working folder through ``container_manager`` and saved as a file
+    record; when ``artifact_store`` is not supplied, one is built as
+    ``ArtifactStore(storage, message_store=message_store)``. Terminal COMPLETED returns
     ``{status: success, target, target_kind, result, artifacts}`` where ``artifacts`` lists
-    only the paths that actually persisted (never fabricated); every other terminal state
-    (incl. input_required) returns a typed error.
+    only the paths that reached the folder or a record, so the orchestrator never cites a
+    file the project lacks; every other terminal state (incl. input_required) returns a
+    typed error.
     """
     server_id = server.get("_id")
     server_name = str(server.get("name") or server_id or "a2a")
@@ -208,30 +224,20 @@ async def delegate_to_a2a_agent(
     if not final_artifacts and message_reply_parts:
         final_artifacts = [{"name": f"{server_name}-response", "parts": message_reply_parts}]
 
-    scope = a2a_artifact_scope(run_id, delegation_id or server_id)
     saved_paths: List[str] = []
     if final_artifacts:
-        try:
-            store = artifact_store
-            if store is None:
-                # message_store is REQUIRED by save_file to claim a checkpoint slot; a store
-                # built without it raises on every write. Building it here (not deferring to
-                # a message_store-less default) is what makes the artifacts actually persist.
-                store = ArtifactStore(storage, message_store=message_store)
-                await store.initialize()
-            used_paths: set = set()
-            for artifact in final_artifacts:
-                for path, content in a2a_artifact_to_files(artifact, scope):
-                    path = dedupe_a2a_path(path, used_paths)
-                    try:
-                        await store.save_file(project_id, path, content, run_id)
-                        saved_paths.append(path)
-                    except Exception as exc:
-                        logger.warning("[A2A_DELEGATE] failed to save artifact '%s': %s", path, exc)
-        except Exception as exc:
-            # Store construction/init failure (e.g. DB down, missing message_store) must not
-            # crash the delegation nor fabricate paths — degrade to zero saved artifacts.
-            logger.warning("[A2A_DELEGATE] artifact store unavailable, nothing persisted: %s", exc)
+        saved_paths = await save_a2a_outputs(
+            final_artifacts,
+            a2a_artifact_scope(run_id, delegation_id or server_id),
+            project_id=project_id,
+            run_id=run_id,
+            creator={"kind": "a2a", "agent": server_name},
+            container_manager=container_manager,
+            artifact_store=(
+                artifact_store if artifact_store is not None
+                else await _file_store(storage, message_store, server_name)
+            ),
+        )
 
     response_text = a2a_response_text(final_artifacts)
     if not response_text:
@@ -248,8 +254,6 @@ async def delegate_to_a2a_agent(
         "target": server_name,
         "target_kind": TARGET_KIND_A2A,
         "result": response_text,
-        # Only paths that actually persisted — never fabricated, so the orchestrator
-        # never cites a file the Artifacts tab doesn't have.
         "artifacts": saved_paths,
         "final_state": last_state,
     }

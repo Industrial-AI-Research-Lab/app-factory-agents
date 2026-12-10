@@ -36,9 +36,6 @@ _providers: Dict[str, OAuth2TokenProvider] = {}
 
 def _cache_key(tenant_id: str, server_id: str, auth_config: A2AAuthConfig) -> str:
     data = auth_config.model_dump(mode="json", exclude_none=True)
-    # refresh_token rotates in-process (see module note); excluding it keeps rotation from
-    # recreating the provider and discarding its live access token — mirrors a2a_client.
-    data.pop("refresh_token", None)
     revision = hashlib.sha256(
         json.dumps(data, sort_keys=True).encode("utf-8")
     ).hexdigest()
@@ -73,9 +70,9 @@ def build_mcp_auth(
     Raises ``pydantic.ValidationError`` if a raw dict is malformed, or ``ValueError`` if
     credentials are missing — callers translate to their own error (HTTP 400 / tool error).
     """
-    if not auth:
+    if auth is None:
         return None
-    auth_config = auth if isinstance(auth, A2AAuthConfig) else A2AAuthConfig(**auth)
+    auth_config = A2AAuthConfig.model_validate(auth)
     if auth_config.type == A2AAuthType.NONE:
         return None
     cache_key = _cache_key(tenant_id, server_id, auth_config)

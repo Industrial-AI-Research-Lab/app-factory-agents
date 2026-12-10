@@ -274,7 +274,18 @@ class DelegationManager:
                 )
                 if suppress_raw_message:
                     retry_sub_task[TaskSchema.SUPPRESS_ASSISTANT_MESSAGE] = True
-                return await target.execute_task(retry_sub_task)
+                try:
+                    return await target.execute_task(retry_sub_task)
+                except Exception as exc:
+                    logger.exception(
+                        "[DELEGATION] rerun exception project_id=%s parent=%s "
+                        "child=%s err=%s",
+                        project_id,
+                        getattr(self.agent, "agent_id", "unknown"),
+                        target_id,
+                        exc,
+                    )
+                    return {"status": "error", "agent_id": target_id, "error": str(exc)}
 
             post = await reviewers.review_post(
                 agent=self.agent,
@@ -309,11 +320,23 @@ class DelegationManager:
             if not isinstance(result, dict) or not ResultSchema.is_completed(result):
                 bad_status = (
                     self._status_value(ResultSchema.get_status(result))
-                    if isinstance(result, dict) else "invalid"
+                    if isinstance(result, dict)
+                    else "invalid"
+                )
+                failure_reason = (
+                    str(result.get("error"))
+                    if isinstance(result, dict) and result.get("error")
+                    else (
+                        "Approved delegation result is not completed "
+                        f"(status={bad_status})"
+                    )
                 )
                 await self._emit_failed(
-                    project_id, target_id, target_name, sub_task,
-                    f"Approved delegation result is not completed (status={bad_status})",
+                    project_id,
+                    target_id,
+                    target_name,
+                    sub_task,
+                    failure_reason,
                     child_status=bad_status,
                 )
                 return {
@@ -593,6 +616,9 @@ class DelegationManager:
                 run_id=run_id,
                 delegation_id=delegation_id,
                 message_store=getattr(shared_context, "message_store", None),
+                container_manager=getattr(
+                    getattr(self.agent, "mcp_executor", None), "container_manager", None
+                ),
             )
         except Exception as exc:
             # The adapter returns typed errors for its own failure modes, but a truly

@@ -13,6 +13,7 @@ from datetime import datetime
 import asyncio
 import uuid
 import logging
+from weakref import WeakValueDictionary
 
 from schemas import ApprovalSchema, ApprovalStatus, EventSchema
 
@@ -44,7 +45,29 @@ class ApprovalManager:
         
         # Pending approvals (in-memory cache, backed by DB)
         self.pending_approvals: Dict[str, Dict] = {}
-    
+        self._decision_locks = WeakValueDictionary()
+
+    def get_decision_lock(self, approval_id: str) -> asyncio.Lock:
+        return self._decision_locks.setdefault(approval_id, asyncio.Lock())
+
+    @staticmethod
+    def _same_approval_run(existing_run_id: Optional[str], incoming_run_id: Optional[str]) -> bool:
+        return existing_run_id == incoming_run_id
+
+    @staticmethod
+    def _same_approval_gate(
+        *,
+        incoming_gate_node_id: Optional[str],
+        existing_gate_node_id: Optional[str],
+        approval_type: str,
+        existing_type: Optional[str],
+    ) -> bool:
+        if incoming_gate_node_id:
+            return existing_gate_node_id == incoming_gate_node_id
+        if existing_gate_node_id:
+            return False
+        return existing_type == approval_type
+
     async def request_approval(
         self,
         project_id: str,
@@ -58,8 +81,6 @@ class ApprovalManager:
         
         Returns the approval_id for tracking in the workflow.
         """
-        # Completed instances belong to a prior visit. Restart recovery reuses
-        # them through the engine's explicit rehydration marker.
         incoming_gate_node_id = (data or {}).get("gate_node_id")
         active_statuses = {
             ApprovalStatus.PENDING.value,
@@ -67,7 +88,7 @@ class ApprovalManager:
         for existing_id, existing in self.pending_approvals.items():
             if existing.get("project_id") != project_id:
                 continue
-            if existing.get("run_id") != run_id:
+            if not self._same_approval_run(existing.get("run_id"), run_id):
                 continue
             existing_status = existing.get("status")
             if hasattr(existing_status, "value"):
@@ -79,40 +100,51 @@ class ApprovalManager:
                 existing.get("gate_type")
                 or existing.get("subtype")
                 or existing.get("approval_type")
+                or existing.get("type")
             )
-            matches_gate = (
-                (incoming_gate_node_id and existing_gate_node_id == incoming_gate_node_id)
-                or (existing_type == approval_type)
+            if not self._same_approval_gate(
+                incoming_gate_node_id=incoming_gate_node_id,
+                existing_gate_node_id=existing_gate_node_id,
+                approval_type=approval_type,
+                existing_type=existing_type,
+            ):
+                continue
+            logger.info(
+                "[APPROVAL] project_id=%s run_id=%s gate=%s approval_id=%s status=%s reason=reuse — duplicate prevented (memory)",
+                project_id,
+                run_id,
+                incoming_gate_node_id or approval_type,
+                existing_id,
+                existing_status,
             )
-            if matches_gate:
-                logger.info(
-                    "[APPROVAL] Duplicate %s approval prevented (memory) for %s, returning existing %s (status=%s)",
-                    approval_type, project_id, existing_id, existing_status,
-                )
-                return existing_id
+            return existing_id
 
         if self.message_store:
             try:
                 pending_in_db = await self.message_store.get_pending_approvals_for_project(project_id, limit=10)
                 for pa in pending_in_db or []:
-                    if pa.get("run_id") != run_id:
+                    if not self._same_approval_run(pa.get("run_id"), run_id):
                         continue
-                    pa_type = pa.get("subtype") or pa.get("type")
+                    pa_type = pa.get("subtype") or pa.get("gate_type") or pa.get("type")
                     pa_gate_node_id = (pa.get("data") or {}).get("gate_node_id")
-                    matches = (
-                        (incoming_gate_node_id and pa_gate_node_id == incoming_gate_node_id)
-                        or (pa_type == approval_type)
-                    )
-                    if matches:
-                        existing_id = (pa.get("data") or {}).get("approval_id")
-                        if existing_id:
-                            logger.info(
-                                "[APPROVAL] Duplicate %s approval prevented (DB pending) for %s, returning existing %s",
-                                approval_type, project_id, existing_id,
-                            )
-                            # Hydrate in-memory so wait_for_approval finds it.
-                            self.pending_approvals.setdefault(existing_id, pa)
-                            return existing_id
+                    if not self._same_approval_gate(
+                        incoming_gate_node_id=incoming_gate_node_id,
+                        existing_gate_node_id=pa_gate_node_id,
+                        approval_type=approval_type,
+                        existing_type=pa_type,
+                    ):
+                        continue
+                    existing_id = (pa.get("data") or {}).get("approval_id")
+                    if existing_id:
+                        logger.info(
+                            "[APPROVAL] project_id=%s run_id=%s gate=%s approval_id=%s reason=reuse — duplicate prevented (DB pending)",
+                            project_id,
+                            run_id,
+                            incoming_gate_node_id or approval_type,
+                            existing_id,
+                        )
+                        self.pending_approvals.setdefault(existing_id, pa)
+                        return existing_id
             except Exception as e:
                 logger.warning(f"[APPROVAL] Failed to check DB for existing approvals: {e}")
         
@@ -152,10 +184,8 @@ class ApprovalManager:
             except Exception as e:
                 logger.warning(f"Failed to append approval message: {e}")
 
-        # Snapshot files from container/repo to DB when user input is awaited
-        # This ensures files are versioned and recoverable. Skipped for ephemeral
-        # Agent-result gates pass snapshot=False: they review an LLM result rather
-        # than a file checkpoint, avoiding a repository snapshot on every call.
+        # Agent-result gates pass snapshot=False: they review an LLM result, not a
+        # file checkpoint.
         if snapshot:
             await self._snapshot_files_to_db(project_id, run_id)
 
@@ -171,10 +201,6 @@ class ApprovalManager:
         return approval_id
     
     async def _snapshot_files_to_db(self, project_id: str, run_id: Optional[str] = None) -> int:
-        """Snapshot current files from container/repo to DB.
-        
-        Called when user input is awaited to persist file state.
-        """
         logger.info(f"[SNAPSHOT] Starting snapshot for {project_id}, run_id={run_id}")
         logger.info(f"[SNAPSHOT] container_manager={self.container_manager is not None}, artifact_store={self.artifact_store is not None}")
         
@@ -183,9 +209,8 @@ class ApprovalManager:
             return 0
         
         try:
-            # Get files from container/repo
-            artifacts = await self._get_files_from_container_or_repo(project_id)
-            logger.info(f"[SNAPSHOT] Got {len(artifacts) if artifacts else 0} artifacts from container/repo")
+            artifacts = await self._get_files_from_container(project_id)
+            logger.info(f"[SNAPSHOT] Got {len(artifacts) if artifacts else 0} artifacts from the sandbox")
             if not artifacts:
                 return 0
             
@@ -202,71 +227,39 @@ class ApprovalManager:
             logger.warning(f"[SNAPSHOT] Traceback: {traceback.format_exc()}")
             return 0
     
-    async def _get_files_from_container_or_repo(self, project_id: str) -> list:
-        """Get files from container (if active) or git repo."""
-        import subprocess
-        from pathlib import Path
-        from config.artifacts import should_include_file, has_conflict_markers
-        
-        # Try container first
+    async def _get_files_from_container(self, project_id: str) -> list:
+        """The files of the project's open sandbox; none while it is closed, as the
+        copies the agent's file tools already saved to the DB are the newer ones."""
+        from config.artifacts import has_conflict_markers, should_include_file
+        from sandbox.file_collection import iter_artifact_paths
+
         try:
             status = await self.container_manager.get_container_status(project_id)
-            if status.get("active"):
-                files = await self.container_manager.list_files_in_container(project_id, ".")
-                if files:
-                    artifacts = []
-                    for f in files:
-                        path = f if isinstance(f, str) else f.get("path", f.get("name", ""))
-                        if not path or not should_include_file(path):
-                            continue
-                        try:
-                            content = await self.container_manager.read_file_from_container(project_id, path)
-                            if content and not has_conflict_markers(content):
-                                artifacts.append({"path": path, "content": content})
-                        except Exception:
-                            continue
-                    if artifacts:
-                        return artifacts
-        except Exception as e:
-            logger.debug(f"Container read failed, trying repo: {e}")
-        
-        # Fallback to git repo (container-use branch)
-        try:
-            status = await self.container_manager.get_container_status(project_id)
-            repo_path = status.get("repo_path")
-            if not repo_path:
+            if not status.get("active"):
+                logger.info(
+                    "[SNAPSHOT] project_id=%s — sandbox closed, its files are not read",
+                    project_id,
+                )
                 return []
-            
-            base = Path(repo_path)
-            if not base.exists() or not (base / ".git").exists():
-                return []
-            
-            # Checkout container-use branch
-            result = subprocess.run(
-                ["git", "branch", "-a", "--list", "*container-use/*"],
-                cwd=str(base), capture_output=True, text=True
-            )
-            cu_branches = [b.strip().lstrip("* ") for b in result.stdout.strip().splitlines() if b.strip()]
-            if cu_branches:
-                subprocess.run(["git", "checkout", cu_branches[-1]], cwd=str(base), capture_output=True)
-            
-            # Read files using centralized filter
             artifacts = []
-            for p in base.rglob("*"):
-                try:
-                    if p.is_file():
-                        rel = str(p.relative_to(base)).replace("\\", "/")
-                        if not should_include_file(rel):
-                            continue
-                        txt = p.read_text(encoding="utf-8", errors="replace")
-                        if has_conflict_markers(txt):
-                            continue
-                        artifacts.append({"path": rel, "content": txt})
-                except Exception:
+            unreadable = []
+            async for path in iter_artifact_paths(self.container_manager, project_id):
+                if not should_include_file(path):
                     continue
+                try:
+                    content = await self.container_manager.read_file_from_container(project_id, path)
+                    if content and not has_conflict_markers(content):
+                        artifacts.append({"path": path, "content": content})
+                except Exception:
+                    unreadable.append(path)
+            if unreadable:
+                logger.warning(
+                    "[SNAPSHOT] project_id=%s — %d sandbox files could not be read and are left out: %s",
+                    project_id, len(unreadable), unreadable[:5],
+                )
             return artifacts
         except Exception as e:
-            logger.warning(f"Repo read failed: {e}")
+            logger.warning("[SNAPSHOT] project_id=%s — reading the sandbox failed: %s", project_id, e)
             return []
     
     async def wait_for_approval(
@@ -308,7 +301,7 @@ class ApprovalManager:
         feedback: Optional[str] = None,
         project_state: Optional[Dict] = None,
         interaction_response: Optional[Dict[str, Any]] = None,
-        expected_data: Optional[Dict[str, Any]] = None,
+        **cas_guard,
     ) -> bool:
         """Approve a pending gate.
 
@@ -333,6 +326,8 @@ class ApprovalManager:
         project_id = ApprovalSchema.get_project_id(approval)
         run_id = ApprovalSchema.get_run_id(approval)
         resolution = self._build_resolution(interaction_response, feedback)
+        if cas_guard and not callable(getattr(self.message_store, 'resolve_approval_by_approval_id', None)):
+            return False
 
         # Update approval message status in messages collection (SINGLE SOURCE OF TRUTH)
         updated_msg = None
@@ -343,17 +338,12 @@ class ApprovalManager:
                 None,
             )
             if callable(resolver):
-                resolve_kwargs = (
-                    {"expected_data": expected_data}
-                    if expected_data is not None
-                    else {}
-                )
-                updated_msg = await resolver(
-                    approval_id,
-                    "approved",
-                    resolution,
-                    **resolve_kwargs,
-                )
+                if cas_guard:
+                    from orchestration.approval_resolution_store import resolve_record
+                    updated_msg = await resolve_record(self.message_store, approval_id,
+                        'approved', resolution, approval, cas_guard)
+                else:
+                    updated_msg = await resolver(approval_id, 'approved', resolution)
                 if not updated_msg:
                     logger.warning(
                         "[APPROVAL] approval_id=%s decision=approve - CAS lost",
@@ -366,15 +356,43 @@ class ApprovalManager:
                     "approved",
                 )
 
-        approval["status"] = ApprovalStatus.APPROVED
-        approval["approved_at"] = datetime.utcnow().isoformat()
-        approval["feedback"] = feedback
-        if resolution:
-            approval["interaction_response"] = resolution["interaction_response"]
-            approval["data"] = {
-                **(approval.get("data") or {}),
-                "resolution": resolution,
-            }
+        # Delegation gates are mid-agent (not graph gates), so they get no
+        # user_message snapshot — they must not appear in conversation history.
+        _is_delegation = bool((approval.get("data") or {}).get("delegation_gate"))
+        try:
+            if not _is_delegation:
+                approval_type = approval.get("type", "general")
+                content = (feedback or "").strip() or f"[APPROVE] {approval_type}"
+                message = None
+                if self.message_store:
+                    try:
+                        message = await self.message_store.append_user_message(
+                            project_id,
+                            content,
+                            run_id=run_id,
+                            metadata={"action": "approval", "phase": approval_type},
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to append approval message: {e}")
+                await self._checkpoint_decision(
+                    approval_id, approval, "approve", "User approval", content, message,
+                    project_state,
+                )
+        finally:
+            # The decision is already stored and the gate reads only this card, so it
+            # flips even when the point above is cancelled.
+            if updated_msg:
+                approval.update(updated_msg)
+
+            approval["status"] = ApprovalStatus.APPROVED
+            approval["approved_at"] = datetime.utcnow().isoformat()
+            approval["feedback"] = feedback
+            if resolution:
+                approval["interaction_response"] = resolution["interaction_response"]
+                approval["data"] = {
+                    **(approval.get("data") or {}),
+                    "resolution": resolution,
+                }
 
         if self.message_store:
             # Emit SSE event so UI updates in real-time
@@ -383,53 +401,6 @@ class ApprovalManager:
                     "project_id": project_id,
                     "message": updated_msg
                 })
-        
-        # Create a synthetic user_message checkpoint so this approval is revertable.
-        # Delegation gates are mid-agent (not graph gates), so they get no
-        # user_message snapshot — they must not appear in conversation history.
-        _is_delegation = bool((self.pending_approvals[approval_id].get("data") or {}).get("delegation_gate"))
-        if project_state and not _is_delegation:
-            try:
-                sc = project_state.get("shared_context")
-                if sc:
-                    approval_type = self.pending_approvals[approval_id].get("type", "general")
-                    content = (feedback or "").strip() or f"[APPROVE] {approval_type}"
-                    await sc.add_conversation_message(
-                        role="user",
-                        content=content,
-                        phase=approval_type,
-                        metadata={"action": "approval"}
-                    )
-                    # Revert consumes conversation_index as a message-store
-                    # sequence (truncate before_index), so record the real
-                    # latest sequence — not a count of the deprecated,
-                    # always-empty in-memory conversation cache.
-                    idx = (
-                        await self.message_store.get_latest_sequence(project_id)
-                        if self.message_store
-                        else 0
-                    )
-
-                    if self.snapshot_manager:
-                        await self.snapshot_manager.create_snapshot(
-                            project_id,
-                            sc,
-                            snap_type="user_message",
-                            label="User approval",
-                            phase=project_state.get("current_phase") or None,
-                            meta={
-                                "tags": ["user_action", "user_message", "approval"],
-                                "conversation_index": idx,
-                                "input_prefill": content,
-                            },
-                        )
-                        logger.info(f"[APPROVE] Created user_message snapshot for {project_id} at conv_index={idx}")
-                    else:
-                        logger.warning(f"[APPROVE] snapshot_manager is None, cannot create snapshot for {project_id}")
-                else:
-                    logger.warning(f"[APPROVE] shared_context is None for {project_id}, cannot create snapshot")
-            except Exception as e:
-                logger.error(f"[APPROVE] Failed to create snapshot for {project_id}: {e}")
 
         # Append system message for approval result (unified message system).
         # Skipped for delegation gates: they are surfaced only via agent.delegation.*
@@ -437,7 +408,7 @@ class ApprovalManager:
         # into conversation history (mirrors the user_message snapshot guard above).
         if self.message_store and not _is_delegation:
             try:
-                approval_type = self.pending_approvals[approval_id].get("type", "general")
+                approval_type = approval.get("type", "general")
                 message = await self.message_store.append_system_message(
                     project_id=project_id,
                     subtype="approval_result",
@@ -456,6 +427,7 @@ class ApprovalManager:
             "approval_id": approval_id,
             "status": "approved",
             "project_id": project_id,
+            "revision": (approval.get("data") or {}).get("revision"),
         })
         return True
 
@@ -464,7 +436,8 @@ class ApprovalManager:
         approval_id: str,
         reason: str,
         interaction_response: Optional[Dict[str, Any]] = None,
-        expected_data: Optional[Dict[str, Any]] = None,
+        project_state: Optional[Dict] = None,
+        **cas_guard,
     ) -> bool:
         """Reject a pending gate"""
         if approval_id not in self.pending_approvals:
@@ -476,6 +449,8 @@ class ApprovalManager:
         project_id = ApprovalSchema.get_project_id(approval)
         run_id = ApprovalSchema.get_run_id(approval)
         resolution = self._build_resolution(interaction_response, reason)
+        if cas_guard and not callable(getattr(self.message_store, 'resolve_approval_by_approval_id', None)):
+            return False
         _is_delegation = bool((approval.get("data") or {}).get("delegation_gate"))
 
         # Update approval message status in messages collection (SINGLE SOURCE OF TRUTH)
@@ -487,17 +462,12 @@ class ApprovalManager:
                 None,
             )
             if callable(resolver):
-                resolve_kwargs = (
-                    {"expected_data": expected_data}
-                    if expected_data is not None
-                    else {}
-                )
-                updated_msg = await resolver(
-                    approval_id,
-                    "rejected",
-                    resolution,
-                    **resolve_kwargs,
-                )
+                if cas_guard:
+                    from orchestration.approval_resolution_store import resolve_record
+                    updated_msg = await resolve_record(self.message_store, approval_id,
+                        'rejected', resolution, approval, cas_guard)
+                else:
+                    updated_msg = await resolver(approval_id, 'rejected', resolution)
                 if not updated_msg:
                     logger.warning(
                         "[APPROVAL] approval_id=%s decision=reject - CAS lost",
@@ -510,15 +480,43 @@ class ApprovalManager:
                     "rejected",
                 )
 
-        approval["status"] = ApprovalStatus.REJECTED
-        approval["rejected_at"] = datetime.utcnow().isoformat()
-        approval["reason"] = reason
-        if resolution:
-            approval["interaction_response"] = resolution["interaction_response"]
-            approval["data"] = {
-                **(approval.get("data") or {}),
-                "resolution": resolution,
-            }
+        try:
+            # Delegation cards get neither the chat message nor the revert point; approve() says why.
+            if not _is_delegation:
+                message = None
+                if self.message_store:
+                    try:
+                        approval_type = approval.get("type", "general")
+                        message = await self.message_store.append_system_message(
+                            project_id=project_id,
+                            subtype="approval_result",
+                            content=f"{approval_type.capitalize()} rejected: {reason}",
+                            run_id=run_id,
+                            data={"approval_id": approval_id, "result": "rejected", "reason": reason}
+                        )
+                        await self.event_emitter.emit("message_appended", run_id, {
+                            "project_id": project_id,
+                            "message": message
+                        })
+                    except Exception as e:
+                        logger.warning(f"Failed to append rejection message: {e}")
+                await self._checkpoint_decision(
+                    approval_id, approval, "reject", "User rejection", reason, message,
+                    project_state,
+                )
+        finally:
+            if updated_msg:
+                approval.update(updated_msg)
+
+            approval["status"] = ApprovalStatus.REJECTED
+            approval["rejected_at"] = datetime.utcnow().isoformat()
+            approval["reason"] = reason
+            if resolution:
+                approval["interaction_response"] = resolution["interaction_response"]
+                approval["data"] = {
+                    **(approval.get("data") or {}),
+                    "resolution": resolution,
+                }
 
         if self.message_store:
             # Emit SSE event so UI updates in real-time
@@ -528,31 +526,41 @@ class ApprovalManager:
                     "message": updated_msg
                 })
 
-        # Append system message for rejection — skipped for delegation gates (see approve()).
-        if self.message_store and not _is_delegation:
-            try:
-                approval_type = self.pending_approvals[approval_id].get("type", "general")
-                message = await self.message_store.append_system_message(
-                    project_id=project_id,
-                    subtype="approval_result",
-                    content=f"{approval_type.capitalize()} rejected: {reason}",
-                    run_id=run_id,
-                    data={"approval_id": approval_id, "result": "rejected", "reason": reason}
-                )
-                await self.event_emitter.emit("message_appended", run_id, {
-                    "project_id": project_id,
-                    "message": message
-                })
-            except Exception as e:
-                logger.warning(f"Failed to append rejection message: {e}")
-
         await self.event_emitter.emit(EventSchema.APPROVAL_GIVEN, run_id, {
             "approval_id": approval_id,
             "status": "rejected",
             "reason": reason,
             "project_id": project_id,
+            "revision": (approval.get("data") or {}).get("revision"),
         })
         return True
+
+    async def _checkpoint_decision(
+        self, approval_id, approval, action, label, prefill, message, project_state
+    ) -> None:
+        if not self.snapshot_manager:
+            return
+        project_id = ApprovalSchema.get_project_id(approval)
+        try:
+            await self.snapshot_manager.checkpoint_action(
+                project_id,
+                run_id=ApprovalSchema.get_run_id(approval),
+                action=action,
+                label=label,
+                phase=(project_state or {}).get("current_phase") or None,
+                input_prefill=prefill,
+                shared_context=(project_state or {}).get("shared_context"),
+                message=message,
+                approval_id=approval_id,
+                approval_data=ApprovalSchema.get_data(approval),
+            )
+        except Exception:
+            logger.exception(
+                "[APPROVAL] project_id=%s approval_id=%s decision=%s — revert point not saved",
+                project_id,
+                approval_id,
+                action,
+            )
 
     @staticmethod
     def _build_resolution(

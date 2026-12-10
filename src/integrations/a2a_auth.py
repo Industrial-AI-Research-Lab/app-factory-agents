@@ -22,15 +22,34 @@ authentication, token exchange (RFC 8693), DPoP / sender-constrained tokens.
 """
 import asyncio
 import logging
-import os
+import re
 import time
 from typing import Awaitable, Callable, Mapping, Optional
 
 import httpx
 
-from schemas.configuration_schemas import A2AAuthConfig, A2AAuthType
+from schemas.configuration_schemas import (
+    A2AAuthConfig,
+    A2AAuthType,
+    A2AOAuth2GrantType,
+    IntegrationAuthEnvError,
+)
 
 logger = logging.getLogger(__name__)
+
+_OAUTH2_TOKEN_ERRORS = frozenset({
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+    "unsupported_grant_type", "invalid_scope", "server_error", "temporarily_unavailable",
+})
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_HEADER_VALUE = re.compile(r"[!-~](?:[\t -~]*[!-~])?")
+
+
+def _validate_auth_header(name: str, value: str) -> None:
+    if not _HEADER_NAME.fullmatch(name):
+        raise ValueError("Invalid authentication header name")
+    if not _HEADER_VALUE.fullmatch(value):
+        raise ValueError("Invalid authentication header value")
 
 
 class OAuth2TokenError(Exception):
@@ -100,23 +119,31 @@ class OAuth2TokenProvider:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 resp = await client.post(self._token_url, data=data)
         except httpx.HTTPError as exc:
-            raise OAuth2TokenError(f"token endpoint unreachable: {exc}") from exc
+            raise OAuth2TokenError("token endpoint unreachable") from exc
 
         if resp.status_code != 200:
-            # Surface Keycloak's error/description (e.g. invalid_grant = expired refresh
-            # token) without echoing the request body.
-            detail = f": HTTP {resp.status_code}"
+            message = f"token request failed: HTTP {resp.status_code}"
             try:
                 body = resp.json()
-                detail = f": {body.get('error')} {body.get('error_description', '')}".rstrip()
-            except Exception:
-                pass
-            raise OAuth2TokenError(f"token request failed{detail}")
+            except ValueError:
+                body = None
+            error = body.get("error") if isinstance(body, dict) else None
+            if isinstance(error, str) and error in _OAUTH2_TOKEN_ERRORS:
+                message += f" ({error})"
+            # Raised from the status error so a caller's retry policy can tell a 503 from a 401.
+            raise OAuth2TokenError(message) from httpx.HTTPStatusError(
+                message, request=resp.request, response=resp
+            )
 
-        tok = resp.json()
-        access = tok.get("access_token")
+        try:
+            tok = resp.json()
+        except ValueError:
+            raise OAuth2TokenError("token response was not valid JSON") from None
+        access = tok.get("access_token") if isinstance(tok, dict) else None
         if not access:
             raise OAuth2TokenError("token response contained no access_token")
+        if not isinstance(access, str) or not _HEADER_VALUE.fullmatch(access):
+            raise OAuth2TokenError("token response contained an invalid access_token")
         self._access_token = access
         # Cache until the skew window before real expiry. A present expires_in is honored (a
         # sub-skew value floors to 0 → re-fetch); an omitted one falls back to _MIN_TTL_SECONDS
@@ -156,6 +183,7 @@ class StaticHeaderAuth(httpx.Auth):
     """
 
     def __init__(self, header_name: str, header_value: str):
+        _validate_auth_header(header_name, header_value)
         self._header_name = header_name
         self._header_value = header_value
 
@@ -179,6 +207,8 @@ class OAuth2BearerAuth(httpx.Auth):
     def __init__(self, provider: OAuth2TokenProvider, extra_headers: Optional[Mapping[str, str]] = None):
         self._provider = provider
         self._extra_headers = dict(extra_headers or {})
+        for name, value in self._extra_headers.items():
+            _validate_auth_header(name, value)
 
     async def async_auth_flow(self, request):
         request.headers.update(self._extra_headers)
@@ -193,40 +223,18 @@ class OAuth2BearerAuth(httpx.Auth):
             yield request
 
 
-def _resolve_secret(direct: Optional[str], env_name: Optional[str]) -> Optional[str]:
-    """Prefer a directly-stored secret, else read the named backend env var."""
-    if direct:
-        return direct
-    if env_name:
-        return os.getenv(env_name)
-    return None
-
-
-def validate_auth_env_vars(auth_config: A2AAuthConfig) -> None:
-    """Reject a config whose secret env var is unset — at SAVE time, not mid-run.
-
-    oauth2 with client_secret_env would otherwise construct fine and only fail 5 minutes
-    later when the token endpoint is first called. Checked only when the env var is the
-    actual source: a directly-stored token/secret takes precedence in build_auth and makes
-    the env var irrelevant. Raises ValueError; callers translate (HTTP 400 in the config
-    APIs). Shared by the A2A config service and the external-MCP save/discover paths.
-    """
-    if (auth_config.type in [A2AAuthType.BEARER, A2AAuthType.API_KEY]
-            and auth_config.token_env and not auth_config.token
-            and not os.getenv(auth_config.token_env)):
-        raise ValueError(
-            f"auth env var {auth_config.token_env} is not set on the backend process"
-        )
+def validate_stored_auth(auth_config: A2AAuthConfig) -> None:
+    credentials = []
+    if auth_config.type in (A2AAuthType.BEARER, A2AAuthType.API_KEY):
+        credentials.append((auth_config.token, auth_config.token_env))
     if auth_config.type == A2AAuthType.OAUTH2:
-        for env_name, direct in (
-            (auth_config.client_secret_env, auth_config.client_secret),
-            (auth_config.refresh_token_env, auth_config.refresh_token),
-            (auth_config.token_env, auth_config.token),
-        ):
-            if env_name and not direct and not os.getenv(env_name):
-                raise ValueError(
-                    f"auth env var {env_name} is not set on the backend process"
-                )
+        credentials.append((auth_config.client_secret, auth_config.client_secret_env))
+        if auth_config.grant_type == A2AOAuth2GrantType.REFRESH_TOKEN:
+            credentials.append((auth_config.refresh_token, auth_config.refresh_token_env))
+        if auth_config.header_name:
+            credentials.append((auth_config.token, auth_config.token_env))
+    if any(reference and not direct for direct, reference in credentials):
+        raise IntegrationAuthEnvError()
 
 
 def build_oauth2_provider(
@@ -234,14 +242,14 @@ def build_oauth2_provider(
     *,
     on_refresh_token: Optional[Callable[[str], Awaitable[None]]] = None,
 ) -> OAuth2TokenProvider:
-    """Construct a provider from an ``oauth2`` A2AAuthConfig (validated upstream)."""
+    validate_stored_auth(auth_config)
     grant = getattr(auth_config.grant_type, "value", auth_config.grant_type)
     return OAuth2TokenProvider(
         token_url=auth_config.token_url,
         client_id=auth_config.client_id,
         grant_type=grant,
-        client_secret=_resolve_secret(auth_config.client_secret, auth_config.client_secret_env),
-        refresh_token=_resolve_secret(auth_config.refresh_token, auth_config.refresh_token_env),
+        client_secret=auth_config.client_secret,
+        refresh_token=auth_config.refresh_token,
         scope=auth_config.scope,
         on_refresh_token=on_refresh_token,
     )
@@ -262,6 +270,7 @@ def build_auth(
     provider_factory lets the runtime client inject its per-server *cached* OAuth2 provider;
     the config service omits it and gets a fresh provider (admin calls are rare).
     """
+    validate_stored_auth(auth_config)
     auth_type = auth_config.type
     if auth_type == "none":
         return None
@@ -281,10 +290,6 @@ def build_auth(
 
 
 def _require_token(auth_config: A2AAuthConfig, label: str) -> str:
-    token = _resolve_secret(auth_config.token, auth_config.token_env)
-    if not token:
-        raise ValueError(
-            f"auth env var {auth_config.token_env} is not set on the backend process"
-            if auth_config.token_env else f"{label} requires a token or token_env"
-        )
-    return token
+    if not auth_config.token:
+        raise ValueError(f"{label} requires a token")
+    return auth_config.token

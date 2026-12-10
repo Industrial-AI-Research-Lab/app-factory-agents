@@ -14,11 +14,13 @@ from datetime import datetime
 import asyncio
 import uuid
 import logging
+import inspect
 import copy
 
 from context.shared_context import SharedContext
-from orchestration.agent_clone import clone_agent_for_task
+from agents.agent_clone import clone_agent_for_task
 from orchestration.cancellation import CancellationToken
+from orchestration.terminal_attempt import task_attempt
 from orchestration.backend_boot import get_backend_boot_id
 from orchestration.workflow_task_lifecycle import (
     ABNORMAL_TERMINAL_RESUME_BLOCKED,
@@ -30,15 +32,26 @@ from orchestration.workflow_task_lifecycle import (
 )
 from schemas import EventSchema
 from storage.mongo_backend import MongoStorageBackend
+from storage.project_slots import ProjectSlots
+from storage.terminal_transition import TerminalTransitionConflict
 from storage.project_finish import TERMINAL_PROJECT_STATUSES
 from tools.agent_allowed_tools import (
     apply_agent_tool_allowlist_normalization,
+    apply_legacy_builtin_allow_remap,
     effective_allowed_tool_ids,
 )
 from config.agent_loader import load_tenant_agent_prototypes
+from orchestration.project_configuration import (
+    ProjectConfigurationMissingError,
+    build_agents_from_project_configuration,
+    log_configuration_source,
+    referenced_configuration_id,
+    require_project_configuration,
+)
 from llm.agent_model_params import (
     EffectiveAgentModelParams,
 )
+from llm.connection_profile import route_project_workflow
 from llm.effective_agent_model_validation import (
     AgentModelParamsTarget,
     validate_effective_agent_model_params,
@@ -92,7 +105,101 @@ class ProjectManager:
             return project_data.get("model_id")
         return project_data.get("model_override")
 
-    async def _load_run_config(self, project_id: str, run_config_id: Optional[str]) -> Dict[str, Any]:
+    async def _require_pinned_run_config(self, run_config_id: Optional[str]) -> None:
+        """Raise LookupError when a create pin no longer resolves to a document.
+
+        DELETE reassign only sees projects already in memory/Mongo. Create holds
+        the pin through title LLM before registration; re-check closes that
+        window so we 422 instead of persisting a dead UUID.
+        """
+        pin = str(run_config_id or "").strip()
+        if not pin:
+            return
+        store = self._get_run_config_store()
+        if store is None:
+            logger.warning(
+                "[RUN_CONFIG] run_config_id=%s — store unavailable, skipping pin alive check",
+                pin,
+            )
+            return
+        if hasattr(store, "canonical_project_run_config_id"):
+            await store.canonical_project_run_config_id(pin)
+            return
+        doc = await store.get_config(pin) if hasattr(store, "get_config") else None
+        if doc is None:
+            raise LookupError(f"Run configuration '{pin}' not found")
+
+    async def _abandon_unregistered_start(
+        self, *, project_id: str, run_id: str
+    ) -> None:
+        """Remove run/project/messages created before pin check failed (never registered)."""
+        try:
+            if hasattr(self.storage, "update_run_status"):
+                await self.storage.update_run_status(run_id, "cancelled")
+        except Exception as exc:
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s run_id=%s — abandon status update failed: %s",
+                project_id,
+                run_id,
+                exc,
+            )
+        try:
+            if hasattr(self.storage, "delete_run"):
+                await self.storage.delete_run(run_id)
+        except Exception as exc:
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s run_id=%s — abandon delete_run failed: %s",
+                project_id,
+                run_id,
+                exc,
+            )
+        if self.message_store is not None and hasattr(
+            self.message_store, "delete_messages_after_sequence"
+        ):
+            try:
+                await self.message_store.delete_messages_after_sequence(
+                    project_id, 0, include_target=True
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[RUN_CONFIG] project_id=%s — abandon message cleanup failed: %s",
+                    project_id,
+                    exc,
+                )
+        projects = getattr(self.storage, "projects", None)
+        if projects is not None and hasattr(projects, "delete_one"):
+            try:
+                await projects.delete_one({"project_id": project_id})
+            except Exception as exc:
+                logger.warning(
+                    "[RUN_CONFIG] project_id=%s — abandon project delete failed: %s",
+                    project_id,
+                    exc,
+                )
+
+    async def _delete_project_configuration_after_failed_start(self, project_id: str) -> None:
+        delete = getattr(self.storage, "delete_project_configuration_by_project_id", None)
+        if delete is None:
+            logger.warning(
+                "[EXECUTE] project_id=%s source=project — configuration cleanup unavailable",
+                project_id,
+            )
+            return
+        try:
+            await delete(project_id)
+        except Exception as exc:
+            logger.warning(
+                "[EXECUTE] project_id=%s source=project — configuration cleanup failed: %s",
+                project_id,
+                exc,
+            )
+
+    async def _load_run_config(
+        self,
+        project_id: str,
+        run_config_id: Optional[str],
+        tenant_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Load and normalize run configuration for a project."""
         if not run_config_id:
             return {}
@@ -106,14 +213,20 @@ class ProjectManager:
             )
             return {}
 
-        run_config = await run_config_store.get_config(run_config_id)
+        if hasattr(run_config_store, "get_effective_config_dict"):
+            run_config = await run_config_store.get_effective_config_dict(
+                run_config_id,
+                tenant_id=tenant_id,
+            )
+        else:
+            run_config = await run_config_store.get_config(run_config_id)
         if run_config is None:
             logger.warning(
                 "[RUN_CONFIG] project_id=%s run_config_id=%s - config not found during load",
                 project_id,
                 run_config_id,
             )
-            return {}
+            raise LookupError(f"Run configuration '{run_config_id}' not found")
 
         return normalize_run_config(run_config)
 
@@ -158,11 +271,27 @@ class ProjectManager:
         self,
         agent_pool: List[Any],
         tenant_id: Optional[str],
+        project: Optional[Dict[str, Any]] = None,
     ) -> List[Any]:
-        """Return tenant-resolved prototypes when ``tenant_id`` is set."""
+        """The project's own agents when it references a configuration (raises
+        ProjectConfigurationMissingError if it is missing or not this project's);
+        else the tenant's prototypes if ``tenant_id`` is set, else ``agent_pool``."""
+        project = project or {}
+        project_id = str(project.get("project_id") or "")
+        if referenced_configuration_id(project):
+            log_configuration_source(project_id, "project")
+            document = await require_project_configuration(self.storage, project)
+            deps = self._runtime_deps_from_agent_pool(agent_pool)
+            if deps.get("llm_client") is None and self.llm_client is not None:
+                deps = {**deps, "llm_client": self.llm_client}
+            if deps.get("event_emitter") is None and self.event_emitter is not None:
+                deps = {**deps, "event_emitter": self.event_emitter}
+            return build_agents_from_project_configuration(document, deps)
         tid = str(tenant_id or "").strip()
         if not tid or not self.storage:
+            log_configuration_source(project_id, "library")
             return agent_pool
+        log_configuration_source(project_id, "library")
         prototypes = await load_tenant_agent_prototypes(self.storage, tid)
         deps = self._runtime_deps_from_agent_pool(agent_pool)
         llm_client = deps.get("llm_client") or self.llm_client
@@ -229,6 +358,31 @@ class ProjectManager:
             allow_legacy_reasoning_fallback=True,
         )
     
+    @route_project_workflow
+    async def _restore_effective_agent_model_params(self, project_id: str) -> None:
+        project = self.active_projects[project_id]
+        shared_context = project["shared_context"]
+        try:
+            effective = await self.validate_effective_agent_model_params(
+                project["resolved_agent_pool"],
+                run_config=shared_context.cache.get("run_config"),
+                project_model=project.get("model_id"),
+                force_project_model=bool(project.get("force_model")),
+                project_reasoning_effort=project.get("reasoning_effort"),
+                project_temperature=project.get("temperature"),
+            )
+        except Exception as exc:
+            # Unlike a new run, a stored project must still load to be resumed,
+            # approved or reverted, so a failed check leaves its stored values.
+            logger.warning(
+                "[MODEL_PARAMS] project_id=%s — could not recompute agent model "
+                "parameters on restore; agents use their stored values: %r",
+                project_id,
+                exc,
+            )
+            return
+        setattr(shared_context, "_effective_agent_model_params", effective)
+
     def create_project_agents(
             self,
             project_id: str,
@@ -270,6 +424,9 @@ class ProjectManager:
                 a.mcp_executor = proto.mcp_executor
             if hasattr(proto, "deploy_service") and proto.deploy_service:
                 a.deploy_service = proto.deploy_service
+            # Leftover builtin UUID / {tenant}__wire → wire while registry still
+            # holds the mapping; migration delete would otherwise strand clones.
+            apply_legacy_builtin_allow_remap(a)
             clones.append(a)
         for clone in clones:
             try:
@@ -363,6 +520,7 @@ class ProjectManager:
         project_name: Optional[str] = None,
         approval_mode: Optional[str] = None,
         api_key_override: Optional[str] = None,
+        explicit_bifrost_key: Optional[str] = None,
         model_override: Optional[str] = None,
         fallback_models_override: Optional[List[str]] = None,
         force_model: bool = False,
@@ -372,6 +530,8 @@ class ProjectManager:
         reasoning_effort: Optional[str] = None,
         temperature: Optional[float] = None,
         created_by: Optional[str] = None,
+        llm_connection_identity: Optional[Dict[str, Any]] = None,
+        project_configuration: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Start a new project.
@@ -389,190 +549,257 @@ class ProjectManager:
             project_id: Unique identifier for this project
         """
         project_id = str(uuid.uuid4())
+        configuration_id = None
+        configuration_stored = False
+        try:
+            if project_configuration is not None:
+                if not isinstance(project_configuration, dict):
+                    raise ValueError("project configuration must be an object")
+                bound_configuration = copy.deepcopy(project_configuration)
+                bound_configuration["project_id"] = project_id
+                bound_configuration["tenant_id"] = tenant_id
+                stored_configuration = await self.storage.insert_project_configuration(
+                    bound_configuration
+                )
+                configuration_id = str(
+                    stored_configuration.get("configuration_id") or ""
+                ).strip()
+                configuration_stored = True
 
-        # Get config
-        normalized_run_config = await self._load_run_config(project_id, run_config_id)
-
-        # Precedence: explicit request value > run config's approval_mode > "human".
-        approval_mode = self._resolve_approval_mode(approval_mode, normalized_run_config)
-
-        print(f"🚀 Starting project with approval_mode={approval_mode}")
-
-        # Resolve and validate before title generation or run persistence so a
-        # bad project/run override cannot leave partially-created state.
-        resolved_pool = await self._resolve_agent_pool_for_project(agent_pool, tenant_id)
-        effective_agent_model_params = await self.validate_effective_agent_model_params(
-            resolved_pool,
-            run_config=normalized_run_config,
-            project_model=model_override,
-            force_project_model=force_model,
-            project_reasoning_effort=reasoning_effort,
-            project_temperature=temperature,
-        )
-        for agent_id, effective in effective_agent_model_params.items():
-            logger.info(
-                "[MODEL_PARAMS] project_id=%s agent=%s model=%s temperature=%s "
-                "reasoning_effort=%s sources=%s",
+            normalized_run_config = await self._load_run_config(
                 project_id,
-                agent_id,
-                effective.model,
-                effective.temperature,
-                effective.reasoning_effort,
-                effective.sources,
+                run_config_id,
+                tenant_id=tenant_id,
             )
+            await self._require_pinned_run_config(run_config_id)
 
-        # Generate project title
-        project_title = await self.generate_project_title(
-            user_prompt,
-            api_key_override=api_key_override,
-            fallback_models_override=fallback_models_override,
-            run_config=normalized_run_config,
-            base_model=model_override,
-            force_model=force_model,
-        )
+            approval_mode = self._resolve_approval_mode(approval_mode, normalized_run_config)
+
+            print(f"🚀 Starting project with approval_mode={approval_mode}")
+
+            # Resolve and validate before title generation or run persistence so a
+            # bad project/run override cannot leave partially-created state.
+            resolved_pool = await self._resolve_agent_pool_for_project(
+                agent_pool,
+                tenant_id,
+                project={
+                    "project_id": project_id,
+                    "tenant_id": tenant_id,
+                    "configuration_id": configuration_id,
+                },
+            )
+            effective_agent_model_params = await self.validate_effective_agent_model_params(
+                resolved_pool,
+                run_config=normalized_run_config,
+                project_model=model_override,
+                force_project_model=force_model,
+                project_reasoning_effort=reasoning_effort,
+                project_temperature=temperature,
+            )
+            for agent_id, effective in effective_agent_model_params.items():
+                logger.info(
+                    "[MODEL_PARAMS] project_id=%s agent=%s model=%s temperature=%s "
+                    "reasoning_effort=%s sources=%s",
+                    project_id,
+                    agent_id,
+                    effective.model,
+                    effective.temperature,
+                    effective.reasoning_effort,
+                    effective.sources,
+                )
+
+            project_title = await self.generate_project_title(
+                user_prompt,
+                api_key_override=api_key_override,
+                fallback_models_override=fallback_models_override,
+                run_config=normalized_run_config,
+                base_model=model_override,
+                force_model=force_model,
+            )
+            # Title LLM is the wide DELETE window: pin must still resolve before
+            # create_run / active_projects, or we persist an orphan UUID.
+            await self._require_pinned_run_config(run_config_id)
+            run_id = str(uuid.uuid4())
+            quota_storage = isinstance(self.storage, MongoStorageBackend)
+            if quota_storage:
+                await self.storage.acquire_project_slot(
+                    project_id, run_id, tenant_id=tenant_id
+                )
+        except BaseException:
+            if configuration_stored:
+                await self._delete_project_configuration_after_failed_start(project_id)
+            raise
 
         # Create the run BEFORE the shared context: the runner reads run_id
         # from the context (not the project dict), and without it the tool
         # ledger is off for the whole run — ask_human can't park.
-        run_id = str(uuid.uuid4())
         try:
-            await self.storage.create_run(
-                project_id=project_id,
-                run_id=run_id,
-                parent_run_id=None,
-                forked_from_conversation_index=None
-            )
-            # Set initial run status to "running" (State Simplification 2.4.1)
-            await self.storage.update_run_status(run_id, "running")
-            if isinstance(self.storage, MongoStorageBackend):
-                await self.storage.stamp_run_backend_boot_id(
-                    run_id, get_backend_boot_id()
-                )
-        except Exception as e:
-            # A project without a run doc can't journal tool calls or park
-            # human questions — fail the start honestly instead of running
-            # in a silently degraded mode.
-            raise RuntimeError(
-                f"Cannot start project {project_id}: run creation failed: {e}"
-            ) from e
-
-        # Create shared context
-        shared_context = SharedContext(
-            project_id,
-            self.storage,
-            run_id=run_id,
-            message_store=self.message_store,
-            run_config=normalized_run_config,
-        )
-        await shared_context.initialize(user_prompt)
-        # Validation can omit an inherited effort that is incompatible with a
-        # project-forced model. Keep that resolved value on the project context
-        # so agent runners never reconstruct and send the stale value.
-        setattr(
-            shared_context,
-            "_effective_agent_model_params",
-            effective_agent_model_params,
-        )
-        
-        # Store ephemeral API key on shared context
-        if api_key_override:
-            setattr(shared_context, "_ephemeral_api_key", api_key_override)
-        if fallback_models_override is not None:
-            setattr(shared_context, "_ephemeral_fallback_models", fallback_models_override)
-
-        # Store the UI-selected model as a project-level fallback.
-        # Run configuration models normally take priority during resolution,
-        # unless `force_model=True` — then the user-selected model wins.
-        if model_override:
-            setattr(shared_context, "_model_override", model_override)
-        if force_model and model_override:
-            setattr(shared_context, "_force_model_override", True)
-        # Project-level reasoning effort beats per-agent static config.
-        # Stored on SharedContext so any agent reading via
-        # `BaseAgent._resolve_reasoning_effort` picks it up automatically.
-        if reasoning_effort:
-            setattr(shared_context, "_reasoning_effort_override", reasoning_effort)
-        if temperature is not None:
-            setattr(shared_context, "_temperature_override", temperature)
-        if tenant_id:
-            setattr(shared_context, "_tenant_id", tenant_id)
-
-        # Create per-project cancellation token and agent clones
-        token = CancellationToken()
-        project_agents = self.create_project_agents(
-            project_id, shared_context, token, resolved_pool
-        )
-
-        # Store project
-        self.active_projects[project_id] = {
-            "project_id": project_id,
-            "run_id": run_id,
-            "user_prompt": user_prompt,
-            "title": project_title,
-            "shared_context": shared_context,
-            "status": "initialized",
-            "created_at": datetime.utcnow().isoformat(),
-            "current_phase": "requirements",
-            "approval_mode": approval_mode,
-            "api_key_override": api_key_override,
-            "model_id": model_override,
-            "force_model": bool(force_model and model_override),
-            "reasoning_effort": reasoning_effort,
-            "temperature": temperature,
-            "workflow_id": workflow_id,
-            "tenant_id": tenant_id,
-            "run_config_id": run_config_id,
-            "agents": project_agents,
-            "resolved_agent_pool": resolved_pool,
-            "token": token
-        }
-        
-        # Create container for project
-        if self.container_manager and self.container_manager.enabled:
             try:
-                container_info = await self.container_manager.get_or_create_container(project_id)
-                env_id = container_info.get("environment_id") if isinstance(container_info, dict) else None
-                repo_path = container_info.get("repo_path") if isinstance(container_info, dict) else None
-                
-                try:
-                    await self.storage.save_container_log(project_id, "created", container_info or {})
-                except Exception:
-                    pass
-                
-                await self.event_emitter.emit(EventSchema.CONTAINER_CREATED, run_id, {
-                    "project_id": project_id,
-                    "branch": f"AppFactory-{project_id}",
-                    "environment_id": env_id,
-                    "repo_path": repo_path,
-                })
-
-                # STRICT: If container is not ready, halt immediately
-                if not env_id:
-                    self.active_projects[project_id]["status"] = "failed"
-                    await self.storage.save_project(
-                        project_id,
-                        self.active_projects[project_id],
-                        actor_id=created_by,
+                await self.storage.create_run(
+                    project_id=project_id,
+                    run_id=run_id,
+                    parent_run_id=None,
+                    forked_from_conversation_index=None
+                )
+                await self.storage.update_run_status(run_id, "running")
+                if isinstance(self.storage, MongoStorageBackend):
+                    await self.storage.stamp_run_backend_boot_id(
+                        run_id, get_backend_boot_id()
                     )
-                    await self.event_emitter.emit(EventSchema.PROJECT_FAILED, run_id, {
-                        "project_id": project_id,
-                        "error": "Container created event returned null environment_id"
-                    })
-                    return project_id
             except Exception as e:
-                print(f"⚠️  Container creation failed: {e}. Falling back to simulation.")
+                # A project without a run doc can't journal tool calls or park
+                # human questions — fail the start honestly instead of running
+                # in a silently degraded mode.
+                raise RuntimeError(
+                    f"Cannot start project {project_id}: run creation failed: {e}"
+                ) from e
+            if quota_storage:
+                await ProjectSlots(self.storage).reservation(
+                    project_id, run_id, None, tenant_id=tenant_id
+                )
 
-        # Sync initial project state to DB immediately (bulletproof persistence)
-        # The first save of the project fields is the only one that records its author.
-        await self._sync_project_to_db(project_id, actor_id=created_by)
+            # Pin must still resolve before initialize upserts project/context/messages.
+            try:
+                await self._require_pinned_run_config(run_config_id)
+            except LookupError:
+                await self._abandon_unregistered_start(project_id=project_id, run_id=run_id)
+                raise
 
-        await self.event_emitter.emit(EventSchema.PROJECT_STARTED, run_id, {
-            "project_id": project_id,
-            "user_prompt": user_prompt
-        })
-        
-        return project_id
-    
+            shared_context = SharedContext(
+                project_id,
+                self.storage,
+                run_id=run_id,
+                message_store=self.message_store,
+                run_config=normalized_run_config,
+            )
+            await shared_context.initialize(user_prompt)
+            # Validation can omit an inherited effort that is incompatible with a
+            # project-forced model. Keep that resolved value on the project context
+            # so agent runners never reconstruct and send the stale value.
+            setattr(
+                shared_context,
+                "_effective_agent_model_params",
+                effective_agent_model_params,
+            )
+
+            if api_key_override:
+                setattr(shared_context, "_ephemeral_api_key", api_key_override)
+            if explicit_bifrost_key:
+                setattr(shared_context, "_ephemeral_bifrost_key", explicit_bifrost_key)
+            if fallback_models_override is not None:
+                setattr(shared_context, "_ephemeral_fallback_models", fallback_models_override)
+
+            # Run configuration models normally take priority during resolution,
+            # unless `force_model=True` — then the user-selected model wins.
+            if model_override:
+                setattr(shared_context, "_model_override", model_override)
+            if force_model and model_override:
+                setattr(shared_context, "_force_model_override", True)
+            # Project-level reasoning effort beats per-agent static config.
+            if reasoning_effort:
+                setattr(shared_context, "_reasoning_effort_override", reasoning_effort)
+            if temperature is not None:
+                setattr(shared_context, "_temperature_override", temperature)
+            if tenant_id:
+                setattr(shared_context, "_tenant_id", tenant_id)
+
+            token = CancellationToken()
+            project_agents = self.create_project_agents(
+                project_id, shared_context, token, resolved_pool
+            )
+
+            # create_run / initialize also await; DELETE still cannot see this
+            # project until it is in active_projects — re-check the pin here.
+            try:
+                await self._require_pinned_run_config(run_config_id)
+            except LookupError:
+                await self._abandon_unregistered_start(project_id=project_id, run_id=run_id)
+                raise
+
+            self.active_projects[project_id] = {
+                "project_id": project_id,
+                "run_id": run_id,
+                "user_prompt": user_prompt,
+                "title": project_title,
+                "shared_context": shared_context,
+                "status": "initialized",
+                "created_at": datetime.utcnow().isoformat(),
+                "current_phase": "requirements",
+                "approval_mode": approval_mode,
+                "api_key_override": api_key_override,
+                "model_id": model_override,
+                "force_model": bool(force_model and model_override),
+                "reasoning_effort": reasoning_effort,
+                "temperature": temperature,
+                "workflow_id": workflow_id,
+                "configuration_id": configuration_id,
+                "tenant_id": tenant_id,
+                "run_config_id": run_config_id,
+                "llm_connection_identity": llm_connection_identity,
+                "agents": project_agents,
+                "resolved_agent_pool": resolved_pool,
+                "token": token
+            }
+
+            if self.container_manager and self.container_manager.enabled:
+                try:
+                    container_info = await self.container_manager.get_or_create_container(project_id)
+                    env_id = container_info.get("environment_id") if isinstance(container_info, dict) else None
+                    repo_path = container_info.get("repo_path") if isinstance(container_info, dict) else None
+
+                    try:
+                        await self.storage.save_container_log(project_id, "created", container_info or {})
+                    except Exception:
+                        pass
+
+                    await self.event_emitter.emit(EventSchema.CONTAINER_CREATED, run_id, {
+                        "project_id": project_id,
+                        "branch": f"AppFactory-{project_id}",
+                        "environment_id": env_id,
+                        "repo_path": repo_path,
+                    })
+
+                    if not env_id:
+                        self.active_projects[project_id]["status"] = "failed"
+                        await self.storage.save_project(
+                            project_id,
+                            self.active_projects[project_id],
+                            actor_id=created_by,
+                        )
+                        await self.event_emitter.emit(EventSchema.PROJECT_FAILED, run_id, {
+                            "project_id": project_id,
+                            "error": "Container created event returned null environment_id"
+                        })
+                        if quota_storage:
+                            await self.storage.release_project_slot(
+                                project_id, run_id, tenant_id=tenant_id
+                            )
+                        return project_id
+                except Exception as e:
+                    print(f"⚠️  Container creation failed: {e}. Falling back to simulation.")
+
+            # The first save of the project fields is the only one that records its author.
+            await self._sync_project_to_db(project_id, actor_id=created_by)
+
+            if quota_storage:
+                await ProjectSlots(self.storage).reservation(
+                    project_id, run_id, None, tenant_id=tenant_id
+                )
+
+            await self.event_emitter.emit(EventSchema.PROJECT_STARTED, run_id, {
+                "project_id": project_id,
+                "user_prompt": user_prompt
+            })
+
+            return project_id
+        except BaseException:
+            self.active_projects.pop(project_id, None)
+            if configuration_stored:
+                await self._delete_project_configuration_after_failed_start(project_id)
+            if quota_storage:
+                await self.storage.release_project_slot(project_id, run_id, tenant_id=tenant_id)
+            raise
+
     async def cancel_project(
         self,
         project_id: str,
@@ -595,13 +822,25 @@ class ProjectManager:
         """Cancel body; caller must own the project lock (or accept races)."""
         proj = self.active_projects.get(project_id)
         if not proj:
+            await self._close_unloaded_project(project_id, reason)
             return
-        
+
+        run_id = proj.get("run_id")
+        finish_attempt = getattr(self.storage, "finish_terminal_attempt", None)
+        if run_id and inspect.iscoroutinefunction(finish_attempt):
+            durable_project = await self.storage.load_project(project_id)
+            durable_run = await self.storage.get_active_run(project_id)
+            if not durable_project or not durable_run:
+                raise TerminalTransitionConflict("Project or active run is missing before cancellation")
+            if durable_run.get("run_id") != run_id:
+                raise TerminalTransitionConflict("Active run changed before cancellation")
+            if durable_project.get("status") in ("completed", "failed") or durable_run.get(
+                "run_status"
+            ) in ("completed", "failed"):
+                raise TerminalTransitionConflict("Project already reached a terminal outcome")
+
         await self.event_emitter.emit(EventSchema.PROJECT_STOPPING, proj.get("run_id"), {"project_id": project_id, "reason": reason})
 
-        proj["status"] = "cancelled"
-        proj["cancelled"] = True
-        
         sc = proj.get("shared_context")
         try:
             if sc is not None:
@@ -624,6 +863,31 @@ class ProjectManager:
                 task.cancel()
             except Exception:
                 pass
+        ensure_attempt = getattr(self.storage, "ensure_terminal_attempt", None)
+        if run_id and inspect.iscoroutinefunction(finish_attempt):
+            ref = task_attempt(task) if task is not None else None
+            if ref is not None and (ref.project_id, ref.run_id) == (project_id, run_id):
+                attempt_id = ref.attempt_id
+            else:
+                attempt_id = await ensure_attempt(project_id, run_id)
+            receipt = await finish_attempt(
+                project_id,
+                run_id,
+                attempt_id,
+                "cancelled",
+                phase=proj.get("current_phase") or "requirements",
+                reason=reason,
+                event_payload={"project_id": project_id, "reason": reason},
+            )
+            if receipt.get("current_attempt") is False:
+                raise TerminalTransitionConflict("Cancellation attempt has been superseded")
+            proj["status"] = "cancelled"
+            proj["cancelled"] = True
+            await self.event_emitter.publish_existing(receipt["event"])
+            return
+
+        proj["status"] = "cancelled"
+        proj["cancelled"] = True
         
         await self.storage.save_project(project_id, {
             "user_prompt": proj.get("user_prompt", ""),
@@ -634,12 +898,12 @@ class ProjectManager:
             "workflow_id": proj.get("workflow_id"),
             "run_config_id": proj.get("run_config_id"),
             "tenant_id": proj.get("tenant_id"),
+            "llm_connection_identity": proj.get("llm_connection_identity"),
             "created_at": proj.get("created_at"),
             "metadata": {"phase": proj.get("current_phase")},
         })
         
         # Also update run status (State Simplification 2.4.1)
-        run_id = proj.get("run_id")
         if run_id:
             try:
                 await self.storage.update_run_status(run_id, "cancelled")
@@ -650,6 +914,64 @@ class ProjectManager:
             "project_id": project_id,
             "reason": reason,
         })
+
+    async def stop_for_revert(self, project_id: str) -> None:
+        proj = self.active_projects.get(project_id)
+        if not proj:
+            return
+        sc = proj.get("shared_context")
+        if sc is not None:
+            sc._cancelled = True
+        token = proj.get("token")
+        if token is not None:
+            token.cancel()
+        task = self.project_tasks.get(project_id)
+        if task is not None and not task.done():
+            mark_workflow_task_explicit_cancel(task)
+            task.cancel()
+
+    async def _close_unloaded_project(self, project_id: str, reason: str) -> None:
+        """Nothing has loaded the project since the backend restarted, so there is no run to
+        stop: the cancel is recorded in storage the way a finished run is."""
+        doc = await self.storage.load_project(project_id)
+        if not doc or doc.get("status") in TERMINAL_PROJECT_STATUSES:
+            return
+        logger.info(
+            "[CANCEL] project_id=%s status=%s — not loaded since restart, closing in storage",
+            project_id,
+            doc.get("status"),
+        )
+        run_id = ((await self.storage.get_active_run(project_id)) or {}).get("run_id")
+        finish_attempt = getattr(self.storage, "finish_terminal_attempt", None)
+        if run_id and inspect.iscoroutinefunction(finish_attempt):
+            attempt_id = await self.storage.ensure_terminal_attempt(project_id, run_id)
+            receipt = await finish_attempt(
+                project_id,
+                run_id,
+                attempt_id,
+                "cancelled",
+                phase=doc.get("current_phase") or "requirements",
+                reason=reason,
+                event_payload={"project_id": project_id, "reason": reason},
+            )
+            if receipt.get("current_attempt") is False:
+                raise TerminalTransitionConflict("Cancellation attempt has been superseded")
+            await self.event_emitter.publish_existing(receipt["event"])
+        elif not (run_id and await self._persist_terminal_status(project_id, "cancelled", run_id=run_id)):
+            await self.storage.save_project(project_id, {**doc, "status": "cancelled"})
+        if self.message_store is not None:
+            try:
+                await self.message_store.cancel_pending_approvals_for_project(project_id)
+            except Exception as exc:
+                logger.warning(
+                    "[CANCEL] project_id=%s cancel pending approvals err=%s", project_id, exc
+                )
+        # project_stopped must carry a run id, and a project that never got a run has none.
+        if run_id and not inspect.iscoroutinefunction(finish_attempt):
+            await self.event_emitter.emit(EventSchema.PROJECT_STOPPED, run_id, {
+                "project_id": project_id,
+                "reason": reason,
+            })
 
     async def wait_for_task_completion(self, project_id: str, timeout: float = 10.0) -> bool:
         """Wait for the active workflow task to stop after cancellation."""
@@ -669,8 +991,10 @@ class ProjectManager:
             await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
             return True
         except asyncio.CancelledError:
-            logger.info("[EXECUTE] project_id=%s - workflow task stopped via cancellation", project_id)
-            return True
+            if task.done():
+                logger.info("[EXECUTE] project_id=%s - workflow task stopped via cancellation", project_id)
+                return True
+            raise
         except asyncio.TimeoutError:
             logger.warning(
                 "[EXECUTE] project_id=%s - workflow task did not stop within %ss",
@@ -700,12 +1024,19 @@ class ProjectManager:
         
         for proj_data in running_projects:
             project_id = proj_data["project_id"]
-            normalized_run_config = await self._load_run_config(project_id, proj_data.get("run_config_id"))
-
-            # Reconstruct SharedContext on the project's active run. A project
-            # without one cannot journal tool calls or park human questions —
-            # refuse to load it at all rather than run it degraded; any later
-            # touch fails loudly in load_project_to_active.
+            try:
+                normalized_run_config = await self._load_run_config(
+                    project_id,
+                    proj_data.get("run_config_id"),
+                    tenant_id=proj_data.get("tenant_id"),
+                )
+            except LookupError as exc:
+                logger.error(
+                    "[RUN_CONFIG] project_id=%s — skipping recover; dead pin: %s",
+                    project_id,
+                    exc,
+                )
+                continue
             active_run = await self.storage.get_active_run(project_id)
             active_run_id = (active_run or {}).get("run_id")
             if not active_run_id:
@@ -756,17 +1087,39 @@ class ProjectManager:
                 "reasoning_effort": reasoning_effort,
                 "temperature": temperature,
                 "workflow_id": proj_data.get("workflow_id"),
+                "configuration_id": proj_data.get("configuration_id"),
                 "run_config_id": proj_data.get("run_config_id"),
                 "tenant_id": proj_data.get("tenant_id"),
+                "llm_connection_identity": proj_data.get("llm_connection_identity"),
                 "token": token
             }
 
             # Create per-project agents
-            resolved_pool = await self._resolve_agent_pool_for_project(
-                agent_pool,
-                proj_data.get("tenant_id"),
-            )
+            try:
+                resolved_pool = await self._resolve_agent_pool_for_project(
+                    agent_pool,
+                    proj_data.get("tenant_id"),
+                    project=self.active_projects[project_id],
+                )
+            except ProjectConfigurationMissingError as exc:
+                logger.warning(
+                    "[ENGINE] project_id=%s source=project — %s",
+                    project_id,
+                    exc,
+                )
+                try:
+                    await self.update_project_status(project_id, "failed")
+                except Exception:
+                    logger.exception(
+                        "[ENGINE] project_id=%s source=project — failed to mark the project failed",
+                        project_id,
+                    )
+                # Left in active_projects without agents, the project would later
+                # run on the orchestrator's global pool.
+                self.active_projects.pop(project_id, None)
+                continue
             self.active_projects[project_id]["resolved_agent_pool"] = resolved_pool
+            await self._restore_effective_agent_model_params(project_id)
             self.active_projects[project_id]["agents"] = self.create_project_agents(
                 project_id, shared_context, token, resolved_pool
             )
@@ -779,6 +1132,37 @@ class ProjectManager:
     def get_project(self, project_id: str) -> Optional[Dict]:
         """Get an active project by ID."""
         return self.active_projects.get(project_id)
+
+    def reassign_active_run_config_ids(
+        self,
+        *,
+        from_ids: list[str] | set[str],
+        to_run_config_id: str | None,
+        tenant_id: str | None = None,
+    ) -> int:
+        """Rewrite in-memory run_config_id so later DB sync does not undo Mongo reassign.
+
+        Empty ``to_run_config_id`` clears the pin (standalone config deleted with
+        no system twin to retarget onto).
+        """
+        from_set = {str(item).strip() for item in from_ids if str(item or "").strip()}
+        if not from_set:
+            return 0
+        clear = to_run_config_id is None or str(to_run_config_id).strip() == ""
+        to_id = None if clear else str(to_run_config_id).strip()
+        if not clear and not to_id:
+            return 0
+        tid = str(tenant_id or "").strip()
+        count = 0
+        for proj in self.active_projects.values():
+            current = str(proj.get("run_config_id") or "").strip()
+            if current not in from_set:
+                continue
+            if tid and str(proj.get("tenant_id") or "").strip() != tid:
+                continue
+            proj["run_config_id"] = to_id
+            count += 1
+        return count
     
     async def load_project_to_active(self, project_id: str, agent_pool: List[Any]) -> Optional[Dict]:
         """
@@ -789,7 +1173,11 @@ class ProjectManager:
         proj_data = await self.storage.load_project(project_id)
         if not proj_data:
             return None
-        normalized_run_config = await self._load_run_config(project_id, proj_data.get("run_config_id"))
+        normalized_run_config = await self._load_run_config(
+            project_id,
+            proj_data.get("run_config_id"),
+            tenant_id=proj_data.get("tenant_id"),
+        )
 
         # Reconstruct SharedContext on the project's active run. No active run
         # means the project cannot journal tool calls or park human questions:
@@ -844,8 +1232,10 @@ class ProjectManager:
             "reasoning_effort": reasoning_effort,
             "temperature": temperature,
             "workflow_id": proj_data.get("workflow_id"),
+            "configuration_id": proj_data.get("configuration_id"),
             "run_config_id": proj_data.get("run_config_id"),
             "tenant_id": proj_data.get("tenant_id"),
+            "llm_connection_identity": proj_data.get("llm_connection_identity"),
             "token": token,
             "_reconstructed": True
         }
@@ -853,7 +1243,9 @@ class ProjectManager:
         self.active_projects[project_id]["resolved_agent_pool"] = await self._resolve_agent_pool_for_project(
             agent_pool,
             proj_data.get("tenant_id"),
+            project=self.active_projects[project_id],
         )
+        await self._restore_effective_agent_model_params(project_id)
         self.active_projects[project_id]["agents"] = self.create_project_agents(
             project_id,
             shared_context,
@@ -874,6 +1266,120 @@ class ProjectManager:
     
     # === State Sync Methods (Bulletproof Persistence) ===
     
+    def _project_db_sync_payload(self, proj: dict) -> dict:
+        return {
+            "user_prompt": proj.get("user_prompt", ""),
+            "title": proj.get("title", "Untitled Project"),
+            "status": proj.get("status", "initialized"),
+            "current_phase": proj.get("current_phase", "requirements"),
+            "approval_mode": proj.get("approval_mode", "human"),
+            "model_id": proj.get("model_id"),
+            "force_model": bool(proj.get("force_model")),
+            "reasoning_effort": proj.get("reasoning_effort"),
+            "temperature": proj.get("temperature"),
+            "workflow_id": proj.get("workflow_id"),
+            "configuration_id": proj.get("configuration_id"),
+            "run_config_id": proj.get("run_config_id"),
+            "tenant_id": proj.get("tenant_id"),
+            "llm_connection_identity": proj.get("llm_connection_identity"),
+            "created_at": proj.get("created_at"),
+            "metadata": {"phase": proj.get("current_phase")},
+        }
+
+    async def _run_config_pin_alive(self, pin: str) -> bool:
+        store = self._get_run_config_store()
+        if store is None:
+            return True
+        try:
+            if hasattr(store, "canonical_project_run_config_id"):
+                await store.canonical_project_run_config_id(pin)
+                return True
+            if hasattr(store, "get_config"):
+                return await store.get_config(pin) is not None
+        except LookupError:
+            return False
+        return True
+
+    async def _heal_stale_run_config_pin(self, project_id: str, proj: dict) -> None:
+        """Adopt Mongo's pin (or clear) when memory disagrees with a live reassign.
+
+        Same-process DELETE reassign mutates this worker's memory; another replica
+        only updates Mongo. Sync must not push a stale UUID — including while the
+        override doc is still alive in the window between reassign and delete.
+        """
+        pin = str(proj.get("run_config_id") or "").strip()
+        if not pin:
+            return
+        mongo_pin = None
+        if hasattr(self.storage, "load_project"):
+            try:
+                existing = await self.storage.load_project(project_id)
+            except Exception as exc:
+                logger.warning(
+                    "[RUN_CONFIG] project_id=%s stale_pin=%s — load_project for heal failed: %s",
+                    project_id,
+                    pin,
+                    exc,
+                )
+                return
+            mongo_pin = str((existing or {}).get("run_config_id") or "").strip() or None
+        if mongo_pin and mongo_pin != pin and await self._run_config_pin_alive(mongo_pin):
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s stale_pin=%s adopted_mongo_pin=%s — "
+                "cross-worker DELETE reassign",
+                project_id,
+                pin,
+                mongo_pin,
+            )
+            proj["run_config_id"] = mongo_pin
+            return
+        if await self._run_config_pin_alive(pin):
+            return
+        logger.warning(
+            "[RUN_CONFIG] project_id=%s stale_pin=%s — clearing dead pin before sync",
+            project_id,
+            pin,
+        )
+        proj["run_config_id"] = None
+
+    async def _reconcile_run_config_pin_from_mongo(
+        self, project_id: str, proj: dict
+    ) -> None:
+        """Adopt a live Mongo pin when save refused an empty overwrite after heal-clear."""
+        if not hasattr(self.storage, "load_project"):
+            return
+        try:
+            existing = await self.storage.load_project(project_id)
+        except Exception as exc:
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s — reconcile load_project failed: %s",
+                project_id,
+                exc,
+            )
+            return
+        mongo_pin = str((existing or {}).get("run_config_id") or "").strip() or None
+        mem_pin = str(proj.get("run_config_id") or "").strip() or None
+        if mongo_pin == mem_pin:
+            return
+        if not mongo_pin and mem_pin and not await self._run_config_pin_alive(mem_pin):
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s mem_pin=%s — clearing dead pin; "
+                "mongo pin was unset after delete",
+                project_id,
+                mem_pin,
+            )
+            proj["run_config_id"] = None
+            return
+        if mongo_pin and await self._run_config_pin_alive(mongo_pin):
+            logger.warning(
+                "[RUN_CONFIG] project_id=%s mem_pin=%s adopted_mongo_pin=%s — "
+                "reconcile after sync",
+                project_id,
+                mem_pin,
+                mongo_pin,
+            )
+            proj["run_config_id"] = mongo_pin
+
     async def _sync_project_to_db(
         self, project_id: str, actor_id: Optional[str] = None
     ) -> None:
@@ -888,24 +1394,28 @@ class ProjectManager:
             return
         
         try:
-            await self.storage.save_project(project_id, {
-                "user_prompt": proj.get("user_prompt", ""),
-                "title": proj.get("title", "Untitled Project"),
-                "status": proj.get("status", "initialized"),
-                "current_phase": proj.get("current_phase", "requirements"),
-                "approval_mode": proj.get("approval_mode", "human"),
-                "model_id": proj.get("model_id"),
-                "force_model": bool(proj.get("force_model")),
-                "reasoning_effort": proj.get("reasoning_effort"),
-                "temperature": proj.get("temperature"),
-                "workflow_id": proj.get("workflow_id"),
-                "run_config_id": proj.get("run_config_id"),
-                "tenant_id": proj.get("tenant_id"),
-                "created_at": proj.get("created_at"),
-                "metadata": {"phase": proj.get("current_phase")},
-            }, actor_id=actor_id)
+            await self._heal_stale_run_config_pin(project_id, proj)
+            payload = self._project_db_sync_payload(proj)
+            await self.storage.save_project(project_id, payload, actor_id=actor_id)
+            # DELETE override reassign can mutate memory during save_project I/O.
+            # Re-persist if run_config_id drifted so a stale override UUID is not left in Mongo.
+            live = self.active_projects.get(project_id)
+            if live is not None and live.get("run_config_id") != payload.get(
+                "run_config_id"
+            ):
+                await self.storage.save_project(
+                    project_id,
+                    self._project_db_sync_payload(live),
+                    actor_id=actor_id,
+                )
+                live = self.active_projects.get(project_id) or live
+            synced = live if live is not None else proj
+            # save_project may have kept a live Mongo pin while heal cleared memory.
+            await self._reconcile_run_config_pin_from_mongo(project_id, synced)
             logger.debug(
-                f"Project {project_id} synced to DB: status={proj.get('status')}, phase={proj.get('current_phase')}")
+                f"Project {project_id} synced to DB: "
+                f"status={synced.get('status')}, phase={synced.get('current_phase')}"
+            )
         except Exception as e:
             logger.error(f"Failed to sync project {project_id} to DB: {e}")
     
@@ -1016,6 +1526,37 @@ class ProjectManager:
         
         old_status = proj.get("status")
         run_id = proj.get("run_id")
+        finish_attempt = getattr(self.storage, "finish_terminal_attempt", None)
+        if (
+            status in TERMINAL_PROJECT_STATUSES
+            and run_id
+            and inspect.iscoroutinefunction(finish_attempt)
+        ):
+            attempt_id = await self.storage.ensure_terminal_attempt(project_id, run_id)
+            phase = "completed" if status == "completed" else (
+                proj.get("current_phase") or "requirements"
+            )
+            receipt = await finish_attempt(
+                project_id,
+                run_id,
+                attempt_id,
+                status,
+                phase=phase,
+                event_payload={"project_id": project_id},
+            )
+            if receipt.get("current_attempt") is False:
+                raise TerminalTransitionConflict("Project attempt has been superseded")
+            proj["status"] = status
+            proj["current_phase"] = phase
+            await self.event_emitter.publish_existing(receipt["event"])
+            logger.info(
+                "[FINALIZE] project_id=%s run_id=%s status=%s previous=%s committed",
+                project_id,
+                run_id,
+                status,
+                old_status,
+            )
+            return
         if status in TERMINAL_PROJECT_STATUSES and run_id:
             proj["status"] = status
             persisted = False
@@ -1210,6 +1751,13 @@ class ProjectManager:
                     guard_set = True
                     return
 
+                finish_attempt = getattr(self.storage, "finish_terminal_attempt", None)
+                if inspect.iscoroutinefunction(finish_attempt):
+                    guard_set = await self._finalize_abnormal_attempt(
+                        project_id, outcome, task
+                    )
+                    return
+
                 run_id = proj.get("run_id")
                 if not run_id:
                     try:
@@ -1329,7 +1877,9 @@ class ProjectManager:
                     guard_set = True
                     if run_id:
                         try:
-                            await self.storage.clear_run_resume_blocked(run_id)
+                            await self.storage.clear_run_resume_blocked(
+                                run_id, preserve_a2a_unknown=True
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "[WORKFLOW_TASK] project_id=%s clear resume_blocked err=%s",
@@ -1405,3 +1955,121 @@ class ProjectManager:
                     "terminal guard — latch released anyway",
                     project_id,
                 )
+
+    async def _finalize_abnormal_attempt(
+        self, project_id: str, outcome: WorkflowTaskOutcome, task: asyncio.Task
+    ) -> bool:
+        ref = task_attempt(task)
+        if ref is None:
+            logger.error(
+                "[FINALIZE] project_id=%s abnormal task has no bound terminal attempt",
+                project_id,
+            )
+            run_id = (self.active_projects.get(project_id) or {}).get("run_id")
+            if run_id:
+                await self.storage.set_run_resume_blocked(
+                    run_id, ABNORMAL_TERMINAL_RESUME_BLOCKED
+                )
+            return bool(run_id)
+
+        if outcome == WorkflowTaskOutcome.UNEXPECTED_CANCEL:
+            error = UNEXPECTED_CANCEL_REASON
+            traceback_text = ""
+        else:
+            exc = task.exception()
+            error = str(exc) if exc else "workflow_task_failed"
+            if exc is not None:
+                import traceback
+
+                traceback_text = "".join(
+                    traceback.format_exception(type(exc), exc, exc.__traceback__)
+                )
+            else:
+                traceback_text = ""
+        project = self.active_projects.get(project_id) or {}
+        try:
+            receipt = await self.storage.finish_terminal_attempt(
+                ref.project_id,
+                ref.run_id,
+                ref.attempt_id,
+                "failed",
+                phase=project.get("current_phase") or "requirements",
+                reason=error,
+                event_payload={
+                    "project_id": project_id,
+                    "error": error,
+                    "traceback": traceback_text,
+                    "outcome": outcome.value,
+                },
+            )
+        except TerminalTransitionConflict:
+            try:
+                run = await self.storage.get_run(ref.run_id)
+            except Exception:
+                logger.exception(
+                    "[FINALIZE] project_id=%s run_id=%s — attempt lookup failed",
+                    project_id,
+                    ref.run_id,
+                )
+                run = None
+            if run and run.get("terminal_attempt_id") not in (None, ref.attempt_id):
+                logger.info(
+                    "[FINALIZE] project_id=%s run_id=%s attempt_id=%s stale abnormal outcome skipped",
+                    project_id,
+                    ref.run_id,
+                    ref.attempt_id,
+                )
+                return True
+            logger.error(
+                "[FINALIZE] project_id=%s run_id=%s attempt_id=%s current terminal outcome conflicted",
+                project_id,
+                ref.run_id,
+                ref.attempt_id,
+            )
+            return await self.storage.set_terminal_persistence_blocked(
+                ref.project_id, ref.run_id, ref.attempt_id
+            )
+        except Exception as exc:
+            logger.error(
+                "[FINALIZE] project_id=%s run_id=%s attempt_id=%s persist failed: %s",
+                project_id,
+                ref.run_id,
+                ref.attempt_id,
+                exc,
+            )
+            return await self.storage.set_terminal_persistence_blocked(
+                ref.project_id, ref.run_id, ref.attempt_id
+            )
+
+        if receipt.get("current_attempt") is False:
+            logger.info(
+                "[FINALIZE] project_id=%s run_id=%s attempt_id=%s historical receipt skipped",
+                project_id,
+                ref.run_id,
+                ref.attempt_id,
+            )
+            return True
+        if project:
+            project["status"] = "failed"
+        try:
+            await self.event_emitter.publish_existing(receipt["event"])
+        except Exception as exc:
+            logger.error(
+                "[FINALIZE] project_id=%s event publish failed: %s", project_id, exc
+            )
+        if self.message_store is not None:
+            try:
+                await self.message_store.append_system_message(
+                    project_id,
+                    "error",
+                    error,
+                    run_id=ref.run_id,
+                    data={"outcome": outcome.value},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[FINALIZE] project_id=%s failure message write failed: %s",
+                    project_id,
+                    exc,
+                )
+        return True

@@ -33,6 +33,14 @@ def is_zip_smoke_ephemeral_server_id(server_id: str) -> bool:
     return bool(_ZIP_SMOKE_SERVER_ID_RE.search(str(server_id or "").strip()))
 
 
+def is_ephemeral_mcp_server_id(server_id: str) -> bool:
+    sid = str(server_id or "").strip()
+    return (
+        is_zip_smoke_ephemeral_server_id(sid)
+        or sid.startswith("img-probe--")
+        or sid.endswith("-img-probe")
+    )
+
 def package_rebuild_blocked(status: Optional[str], *, force_rebuild: bool = False) -> bool:
     """Block duplicate build+smoke.
 

@@ -5,7 +5,7 @@ Defines the format for agent execution results.
 If you need to change field names or structure, change it HERE only.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List
 from dataclasses import dataclass
 from enum import Enum
 
@@ -32,10 +32,10 @@ class ResultSchema:
     # Result field names
     STATUS = "status"
     OUTPUT = "output"
+    DOMAIN_OUTPUT = "domain_output"
     ARTIFACTS = "artifacts"
     REASONING = "reasoning"
     ATTEMPTS = "attempts"
-    # terminal-contract envelope; domain payload stays in OUTPUT
     GENERATION_OUTCOME = "generation_outcome"
     TASK_FAILURE = "task_failure"
     
@@ -66,6 +66,10 @@ class ResultSchema:
     def get_output(result: Dict[str, Any]) -> Any:
         """Get output from result."""
         return result.get(ResultSchema.OUTPUT)
+
+    @staticmethod
+    def get_retry_output(result: Dict[str, Any]) -> Any:
+        return result.get(ResultSchema.DOMAIN_OUTPUT, result.get(ResultSchema.OUTPUT))
     
     @staticmethod
     def get_artifacts(result: Dict[str, Any]) -> List[Dict[str, Any]]:

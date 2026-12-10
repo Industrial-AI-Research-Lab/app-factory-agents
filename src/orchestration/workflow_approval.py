@@ -5,22 +5,20 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def has_reviewed_work(data: dict) -> bool:
+    saved_result = data.get("agent_result")
+    return data.get("has_work_result") is True or (
+        isinstance(saved_result, dict) and "output" in saved_result
+    )
+
+
 async def publish_workflow_approval(
-    shared_context,
-    message_store,
-    approval,
-    *,
-    approval_id,
-    project_id,
-    run_id,
-    gate_node_id
+    shared_context, message_store, *, approval_id, project_id, run_id, gate_node_id
 ):
     try:
-        record = (
-            await message_store.get_approval_by_id(approval_id)
-            if message_store is not None
-            else approval
-        )
+        if message_store is None:
+            raise ValueError("Approval storage is unavailable")
+        record = await message_store.get_approval_by_id(approval_id)
         data = record.get("data") if isinstance(record, dict) else None
         valid = (
             isinstance(data, dict)

@@ -54,6 +54,129 @@ def _event_order(row: dict) -> tuple[datetime, str]:
     return (_when(row), str(row.get("event_id") or row.get("id") or ""))
 
 
+def _stored_order(value: Any, tie: str = "") -> tuple[datetime, str] | None:
+    stamp = _time(value)
+    if stamp == datetime.min.replace(tzinfo=timezone.utc):
+        return None
+    return (stamp, tie)
+
+
+def _a2a_path_segments(
+    path: str | None,
+    *,
+    known_runs: set[str] | frozenset[str] | None = None,
+    artifact_run: str | None = None,
+) -> tuple[str | None, str | None] | None:
+    # 4+ segs: a2a/{run}/{call}/…. 3 segs ambiguous: a2a/{call}/… (no run) or
+    # a2a/{run}/… (no call); mid equal to a known run_id is not a call.
+    parts = [part for part in str(path or "").split("/") if part]
+    if len(parts) < 3 or parts[0] != "a2a":
+        return None
+    if len(parts) >= 4:
+        return parts[1], parts[2]
+    mid = parts[1]
+    if mid and (mid == artifact_run or (known_runs is not None and mid in known_runs)):
+        return mid, None
+    return None, mid
+
+
+def _artifact_as_of(value: Any) -> datetime | None:
+    stamp = _time(value)
+    if stamp == datetime.min.replace(tzinfo=timezone.utc):
+        return None
+    return stamp
+
+
+def _artifact_call_matches(
+    graph: Any,
+    call_id: str,
+    run_id: str | None = None,
+) -> list[dict]:
+    return [
+        node for node in graph.nodes
+        if (
+            str(node.get("details", {}).get("task_id") or "") == call_id
+            or str(node.get("details", {}).get("node_id") or "") == call_id
+            or (
+                f":{call_id}:" in node["id"]
+                and str(node.get("run_id") or "") != call_id
+            )
+        )
+        and (run_id is None or node.get("run_id") == run_id)
+    ]
+
+
+def _artifact_call_shared_run(
+    graph: Any,
+    call_id: str,
+    run_id: str | None = None,
+) -> str | None:
+    runs = {
+        str(node["run_id"])
+        for node in _artifact_call_matches(graph, call_id, run_id)
+        if node.get("run_id")
+    }
+    if len(runs) != 1:
+        return None
+    return next(iter(runs))
+
+
+def _artifact_call_parent(
+    graph: Any,
+    call_id: str,
+    run_id: str | None = None,
+    as_of: datetime | None = None,
+) -> str | None:
+    """Prefer the A2A agent under the call; on dated retries, the latest start at or before as_of.
+
+    When multiple candidates include any without started_at, or span more than one
+    run_id, return None (Run fallback to the shared projected run_id, else project
+    root) rather than preferring an earlier dated attempt over an undated sibling
+    or a later run that reused the same call id.
+    """
+    matching = _artifact_call_matches(graph, call_id, run_id)
+    if not matching:
+        return None
+    delegation_ids = {node["id"] for node in matching if node["type"] == "delegation"}
+    agents = [
+        node for node in graph.nodes
+        if node["type"] == "agent_attempt"
+        and (
+            node["id"] in {row["id"] for row in matching}
+            or node.get("parent_id") in delegation_ids
+        )
+    ]
+
+    def _pick(candidates: list[dict]) -> str | None:
+        if not candidates:
+            return None
+        if len(candidates) == 1:
+            return candidates[0]["id"]
+        if len({node.get("run_id") for node in candidates}) != 1:
+            return None
+        if as_of is None:
+            return None
+        if any(not node.get("started_at") for node in candidates):
+            return None
+        eligible: list[tuple[datetime, str]] = []
+        for node in candidates:
+            started = _time(node.get("started_at"))
+            if started <= as_of:
+                eligible.append((started, node["id"]))
+        if not eligible:
+            return None
+        eligible.sort(key=lambda row: row[0])
+        return eligible[-1][1]
+
+    if agents:
+        a2a_agents = [node for node in agents if node.get("details", {}).get("execution_kind") == "a2a"]
+        return _pick(a2a_agents or agents)
+    delegations = [node for node in matching if node["type"] == "delegation"]
+    if delegations:
+        return _pick(delegations)
+    return _pick(matching)
+
+
 def _lifecycle_identity(row: dict) -> tuple[Any, ...]:
     """Use explicit attempt when persisted, otherwise an event-scoped identity."""
     data = _data(row)
@@ -415,6 +538,7 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
                            snapshots: list[dict] | None = None,
                            artifacts: list[dict] | None = None, deployments: list[dict] | None = None,
                            input_message: dict | None = None,
+                           project_run_ids: set[str] | frozenset[str] | None = None,
                            warnings: list[str] | tuple[str, ...] = (), partial: bool = False) -> dict:
     """Build nodes, edges, stats, and completeness without querying or mutating storage."""
     graph = _Graph()
@@ -445,9 +569,13 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
         node_id = f"run:{project_id}:{run_id}"
         graph.node(node_id=node_id, node_type="run", parent_id=parent_run or project_node, run_id=run_id,
                    title="Run", summary=run.get("run_status"), details={"active": bool(run.get("active")), "run_id": run_id},
-                   correlation="exact" if parent_run or not run.get("parent_run_id") else "inferred")
+                   correlation="exact" if parent_run or not run.get("parent_run_id") else "inferred",
+                   sort_key=_stored_order(run.get("created_at"), run_id))
         graph.edge(parent_run or project_node, node_id, "forked_from" if parent_run else "contains")
         run_nodes[run_id] = node_id
+    # Include live project runs outside this projection so 3-seg a2a/{run}/…
+    # paths classify as run-scoped (and omit) instead of unknown call ids.
+    path_known_runs = set(run_nodes) | {str(rid) for rid in (project_run_ids or ()) if rid}
     unresolved_history: str | None = None
 
     def parent_for_run(run_id: str | None, correlation: str = "exact") -> str:
@@ -558,20 +686,28 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
                    correlation=correlation, sequence=snapshot.get("sequence"), sort_key=_event_order(snapshot))
         graph.edge(parent, node_id, "contains", correlation)
     project_context = project.get("context") if isinstance(project.get("context"), dict) else {}
+    # Queue only: create result nodes after wrappers/delegations so A2A call parents exist.
+    pending_artifacts: list[dict] = []
     for artifact in list(artifacts or project.get("artifacts") or project_context.get("artifacts") or []):
         if not isinstance(artifact, dict):
             continue
-        artifact_id = str(artifact.get("artifact_id") or artifact.get("id") or artifact.get("path") or "")
+        artifact_path = artifact.get("path") or artifact.get("name")
+        artifact_id = str(artifact.get("artifact_id") or artifact.get("id") or artifact_path or "")
         if not artifact_id:
             continue
-        node_id = f"result:artifact:{project_id}:{artifact_id}"
-        graph.node(node_id=node_id, node_type="result", parent_id=project_node, run_id=None, title="Result",
-                   summary=_text(artifact.get("path") or artifact.get("name") or "Artifact"),
-                   details={"display_status": "completed", "result_source": "artifact", "artifact_id": artifact_id,
-                            "artifact_path": artifact.get("path") or artifact.get("name"),
-                            "payload_available": False}, sequence=artifact.get("sequence"))
-        graph.edge(project_node, node_id, "produced")
-    for deployment in list(deployments or project.get("deployments") or project_context.get("deployments") or []):
+        artifact_run = str(artifact.get("run_id") or "") or None
+        a2a_segments = _a2a_path_segments(
+            artifact_path, known_runs=path_known_runs, artifact_run=artifact_run,
+        )
+        scope_run = artifact_run or (a2a_segments[0] if a2a_segments else None)
+        if scope_run and scope_run not in run_nodes:
+            continue
+        pending_artifacts.append({
+            "artifact_id": artifact_id, "path": artifact_path, "run_id": artifact_run,
+            "sequence": artifact.get("sequence") or artifact.get("checkpoint_sequence"),
+            "updated_at": artifact.get("updated_at"),
+        })
+    for deployment in list(deployments or []):
         if not isinstance(deployment, dict):
             continue
         deployment_id = str(deployment.get("deployment_id") or deployment.get("id") or "")
@@ -583,7 +719,8 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
                    summary=_text(deployment.get("status") or deployment.get("deploy_status") or "Deployment"),
                    details={"display_status": status, "result_source": "deployment", "deployment_id": deployment_id,
                             "deployment_url": deployment.get("url"),
-                            "payload_available": False}, sequence=deployment.get("sequence"))
+                            "payload_available": False}, sequence=deployment.get("sequence"),
+                   sort_key=_stored_order(deployment.get("created_at"), deployment_id))
         graph.edge(project_node, node_id, "produced")
     auction_events: list[dict] = []
     for event in event_rows:
@@ -634,6 +771,10 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
             or tasks.get((run_id, str(task_id or "")))
             or parent_for_run(run_id, correlation)
         )
+        min_time = datetime.min.replace(tzinfo=timezone.utc)
+        max_time = datetime.max.replace(tzinfo=timezone.utc)
+        if sort_key is None and started_at is not None and min_time < started_at < max_time:
+            sort_key = (started_at, event_id)
         graph.node(node_id=node_id, node_type="agent_attempt", parent_id=resolved_parent, run_id=run_id,
                    title=agent_name, summary="A2A agent" if a2a else None,
                    details={"agent_id": agent_id, "agent_name": agent_name, "execution_kind": "a2a" if a2a else "local",
@@ -796,9 +937,12 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
             attempt, agent_results or [],
             closed_attempt_count=closed_counts[(attempt["run_id"], attempt["task_id"], attempt["agent_id"])],
         )
+        completed_at = attempt.get("completed_at")
+        result_sort = (completed_at, attempt["node_id"]) if isinstance(completed_at, datetime) else None
         add_result(graph, attempt["node_id"], attempt["run_id"], attempt["node_id"],
                    source="assistant_message", source_message_id=match["id"] if match else None,
-                   sequence=attempt["sequence"], correlation=match["correlation"] if match else "inferred")
+                   sequence=attempt["sequence"], correlation=match["correlation"] if match else "inferred",
+                   sort_key=result_sort)
         # A task_completed terminal is already authoritative for lifecycle
         # completion; some built-in agents intentionally do not emit an
         # assistant result message.  add_terminal_results upgrades this
@@ -1169,6 +1313,46 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
                    sort_key=_event_order(message))
         graph.edge(parent, node_id, "awaits_approval", correlation)
 
+    for artifact in pending_artifacts:
+        artifact_id = artifact["artifact_id"]
+        artifact_path = artifact["path"]
+        artifact_run = artifact["run_id"]
+        a2a_segments = _a2a_path_segments(
+            artifact_path, known_runs=path_known_runs, artifact_run=artifact_run,
+        )
+        call_id = a2a_segments[1] if a2a_segments else None
+        scope_run = artifact_run or (a2a_segments[0] if a2a_segments else None)
+        as_of = _artifact_as_of(artifact.get("updated_at"))
+        # Legacy a2a/{call}/… with no run: a scoped projection hides sibling runs, so
+        # one in-graph match is not ownership — keep under project until a run is known.
+        other_live_runs = {str(rid) for rid in (project_run_ids or ()) if rid} - set(run_nodes)
+        legacy_call_ambiguous = bool(call_id and not scope_run and other_live_runs)
+        parent = (
+            _artifact_call_parent(graph, call_id, scope_run, as_of=as_of)
+            if call_id and not legacy_call_ambiguous
+            else None
+        )
+        if parent is None and not legacy_call_ambiguous:
+            fallback_run = scope_run or (
+                _artifact_call_shared_run(graph, call_id, scope_run) if call_id else None
+            )
+            if fallback_run:
+                parent = run_nodes.get(fallback_run)
+        if parent is None:
+            parent = project_node
+        # Orphans under the project keep empty run_id so the Run filter hides them.
+        node_run = None if parent == project_node else (artifact_run or graph.by_id[parent].get("run_id"))
+        node_id = f"result:artifact:{project_id}:{artifact_id}"
+        graph.node(
+            node_id=node_id, node_type="result", parent_id=parent, run_id=node_run, title="Result",
+            summary=_text(artifact_path or "Artifact"),
+            details={"display_status": "completed", "result_source": "artifact", "artifact_id": artifact_id,
+                     "artifact_path": artifact_path, "payload_available": False},
+            sequence=artifact.get("sequence"),
+            sort_key=_stored_order(artifact.get("updated_at"), artifact_id),
+        )
+        graph.edge(parent, node_id, "produced")
+
     add_terminal_results(
         graph, project, runs, event_rows, attempts, latest_by_run, input_id, all_warnings,
         _data, _text, _status, wrappers, attempts_by_identity, tasks,
@@ -1176,7 +1360,7 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
     add_workflow_output(
         graph, project, input_id, project_id,
         list(artifacts or project.get("artifacts") or project_context.get("artifacts") or []),
-        list(deployments or project.get("deployments") or project_context.get("deployments") or []),
+        list(deployments or []),
         _status, _text,
     )
     for node in graph.nodes:
@@ -1194,10 +1378,25 @@ def project_semantic_trace(*, project: dict, runs: list[dict], events: list[dict
             )
         else:
             node["details"].pop("llm_rounds", None)
-    graph.nodes.sort(key=lambda node: (
-        node["type"] != "input", node.get("sequence") is None, node.get("sequence") or 0,
-        node.get("_trace_sort_key") or (datetime.max.replace(tzinfo=timezone.utc), ""), node["id"],
-    ))
+    max_time = datetime.max.replace(tzinfo=timezone.utc)
+
+    def _node_order(node: dict) -> tuple:
+        # _event_order keeps datetime.min for missing times (lifecycle windows);
+        # graph order must treat that sentinel as unknown / rightmost.
+        sort_key = node.get("_trace_sort_key")
+        min_time = datetime.min.replace(tzinfo=timezone.utc)
+        if sort_key and sort_key[0] < max_time:
+            stamp = max_time if sort_key[0] == min_time else sort_key[0]
+        elif node.get("started_at"):
+            stamp = _time(node["started_at"])
+            if stamp == min_time:
+                stamp = max_time
+        else:
+            stamp = max_time
+        sequence = node.get("sequence")
+        return (node["type"] != "input", stamp, sequence is None, sequence or 0, node["id"])
+
+    graph.nodes.sort(key=_node_order)
     for node in graph.nodes:
         node.pop("_trace_sort_key", None)
     graph.edges.sort(key=lambda edge: edge["id"])

@@ -22,6 +22,7 @@ from storage.message_store import (
     tool_payload_preview,
 )
 from llm.agent_model_params import resolve_effective_agent_model_params
+from storage.deploy_state import DEPLOY_STATE_KEYS, empty_deploy_state
 from utils.run_config import normalize_run_config
 
 
@@ -31,6 +32,16 @@ logger = logging.getLogger(__name__)
 def _bare_agent_id(agent_id: str) -> str:
     """Strip the '@<project-suffix>' runtime suffix (mirrors agent_selection._agent_id_prefix)."""
     return str(agent_id).split("@")[0]
+
+
+# load_from_db never restores these attributes, so whoever rebuilds a context must
+# carry them over from the old one or from the project's stored fields.
+PROJECT_MODEL_OVERRIDES = (
+    ("model_id", "_model_override"),
+    ("force_model", "_force_model_override"),
+    ("reasoning_effort", "_reasoning_effort_override"),
+    ("temperature", "_temperature_override"),
+)
 
 
 # Transport bound on the deliberate journal fetch — NOT a prompt window.
@@ -116,11 +127,8 @@ def _initial_context_field_factories(
         "insights": list,
         "custom_context": dict,
         "workflow_approval": lambda: None,
+        "_review_context": dict,
         "run_config": lambda: normalized_run_config,
-        # Deploy dimension (see docs/state_models/deploy_phase.md)
-        "deploy_status": lambda: "not_started",
-        "deploy_error": lambda: None,
-        "deployments": list,
     }
 
 
@@ -141,6 +149,7 @@ def _build_initial_context_cache(
 def _base_logical_context_field_factories(
     conversation_history: List[Dict[str, Any]],
     legacy_artifacts: List[Dict[str, Any]],
+    deploy_state: Dict[str, Any],
 ) -> Dict[str, Callable[[Dict[str, Any]], Any]]:
     """Describe the base logical context shape exposed to agents."""
     return {
@@ -152,13 +161,13 @@ def _base_logical_context_field_factories(
         "insights": lambda cache: cache.get("insights", []),
         # DEPRECATED compatibility only. Real file artifacts live in ArtifactStore.
         "artifacts": lambda cache: legacy_artifacts,
-        # Deploy-related fields
-        "deploy_status": lambda cache: cache.get("deploy_status", "not_started"),
-        "deploy_error": lambda cache: cache.get("deploy_error"),
-        "deployments": lambda cache: cache.get("deployments", []),
+        # Deploy state lives in the deployments collection, never in the cache.
+        "deploy_status": lambda cache: deploy_state["deploy_status"],
+        "deploy_error": lambda cache: deploy_state["deploy_error"],
+        "deployments": lambda cache: deploy_state["deployments"],
         "project_attachments": lambda cache: cache.get("project_attachments") or [],
         "tenant_artifacts": lambda cache: cache.get("tenant_artifacts") or [],
-        "workflow_approval": lambda cache: cache.get("workflow_approval"),
+        "workflow_approval": lambda cache: deepcopy(cache.get("workflow_approval")),
     }
 
 
@@ -166,6 +175,7 @@ def _build_base_logical_context(
     cache: Dict[str, Any],
     conversation_history: List[Dict[str, Any]],
     legacy_artifacts: List[Dict[str, Any]],
+    deploy_state: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Create the base logical context from the readable context shape."""
     return {
@@ -173,6 +183,7 @@ def _build_base_logical_context(
         for key, factory in _base_logical_context_field_factories(
             conversation_history,
             legacy_artifacts,
+            deploy_state,
         ).items()
     }
 
@@ -184,7 +195,7 @@ def _build_base_logical_context(
 #   must not be shadowed by custom_context outputs. API validation imports this
 #   taxonomy instead of re-declaring its own reserved-key list.
 READABLE_CONTEXT_KEYS = frozenset(
-    _base_logical_context_field_factories([], []).keys()
+    _base_logical_context_field_factories([], [], empty_deploy_state()).keys()
 )
 WRITABLE_CONTEXT_KEYS = frozenset({"requirements", "plan"})
 INITIAL_CONTEXT_KEYS = frozenset(_initial_context_field_factories("", None).keys())
@@ -285,6 +296,7 @@ class SharedContext:
             project_id,
             normalized_run_config,
         )
+        self._deploy_state: Dict[str, Any] = empty_deploy_state()
     
     async def initialize(self, user_prompt: str):
         """Initialize context with user's prompt"""
@@ -325,16 +337,16 @@ class SharedContext:
             msg_metadata = {**(metadata or {}), "phase": phase}
             
             if role == "user":
-                await self.message_store.append_user_message(
+                return await self.message_store.append_user_message(
                     self.project_id, content, run_id=self.run_id, metadata=msg_metadata
                 )
             elif role == "assistant":
-                await self.message_store.append_assistant_message(
+                return await self.message_store.append_assistant_message(
                     self.project_id, content, run_id=self.run_id,
                     phase=phase, metadata=metadata
                 )
             else:
-                await self.message_store.append_system_message(
+                return await self.message_store.append_system_message(
                     self.project_id, subtype="conversation", content=content,
                     run_id=self.run_id, metadata=msg_metadata
                 )
@@ -381,10 +393,24 @@ class SharedContext:
             self._cache["custom_context"] = custom
         return custom
 
+    def _review_context(self) -> Dict[str, Any]:
+        review = self._cache.get("_review_context")
+        if not isinstance(review, dict):
+            review = {}
+            self._cache["_review_context"] = review
+        return review
+
     def _logical_context_view(self, base_context: Dict[str, Any]) -> Dict[str, Any]:
         """Return context with custom keys addressable as top-level logical keys."""
         custom_context = self._custom_context()
         view = {**custom_context, **base_context}
+        approval = view.get("workflow_approval")
+        if approval is not None and (
+            not isinstance(approval, dict)
+            or approval.get("project_id") != self.project_id
+            or approval.get("run_id") != self.run_id
+        ):
+            view["workflow_approval"] = None
         view["custom_context"] = dict(custom_context)
         return view
 
@@ -407,24 +433,36 @@ class SharedContext:
         await self._ensure_loaded()
         return self._custom_context().get(key, default)
 
-    async def write_context_key(self, key: str, value: Any) -> None:
+    async def read_review_context_key_async(self, key: str) -> tuple[bool, Any]:
+        await self._ensure_loaded()
+        review = self._review_context()
+        if key not in review:
+            return False, None
+        return True, deepcopy(review[key])
+
+    async def write_context_key(
+        self, key: str, value: Any, *, preserve_json_strings: bool = False
+    ) -> None:
         """Write a logical contract key to the correct SharedContext location."""
         key = str(key or "").strip()
         if not key:
             raise ValueError("Context key is required")
         if key in READ_ONLY_CONTEXT_KEYS:
             raise ValueError(f"Context key '{key}' is read-only")
+        raw_value = value
         if key == "requirements":
+            self._review_context()[key] = deepcopy(raw_value)
             await self.update_requirements(value if isinstance(value, dict) else {"raw": value})
             return
         if key == "plan":
+            self._review_context()[key] = deepcopy(raw_value)
             await self.update_plan(value if isinstance(value, dict) else {"raw": value})
             return
 
         # context_write's `value` arg is untyped, so a model may return a structured
         # key's value as a JSON string; recover a list/dict before a json_schema
         # validator rejects it. Scalars and plain text stay the strings they were.
-        if isinstance(value, str):
+        if isinstance(value, str) and not preserve_json_strings:
             try:
                 parsed = json.loads(value)
             except (ValueError, TypeError):
@@ -432,6 +470,11 @@ class SharedContext:
             if isinstance(parsed, (list, dict)):
                 value = parsed
 
+        review = self._review_context()
+        if value != raw_value:
+            review[key] = deepcopy(raw_value)
+        else:
+            review.pop(key, None)
         custom_context = self._custom_context()
         custom_context[key] = value
         await self._sync_to_db()
@@ -467,9 +510,58 @@ class SharedContext:
             self._cache["custom_context"] = previous_custom
             raise
 
+    async def capture_refine_state(self, keys: List[str]) -> Dict:
+        await self._ensure_loaded()
+        if any(not isinstance(key, str) or not key or key in READ_ONLY_CONTEXT_KEYS for key in keys):
+            raise ValueError("Invalid refine write contract")
+        values = {}
+        review = {}
+        for key in keys:
+            source = self._cache if key in WRITABLE_CONTEXT_KEYS else self._custom_context()
+            values[key] = [key in source, deepcopy(source.get(key))]
+            review[key] = [key in self._review_context(), deepcopy(self._review_context().get(key))]
+        return {"values": values, "review": review,
+                "workflow_approval": deepcopy(self._cache.get("workflow_approval"))}
+
+    async def restore_refine_state(self, state: Dict) -> None:
+        await self._ensure_loaded()
+        values, review = state.get('values'), state.get('review')
+        if not isinstance(values, dict) or not isinstance(review, dict) or set(values) != set(review):
+            raise ValueError('Invalid refine state')
+        for key in values:
+            if not isinstance(key, str) or not key or key in READ_ONLY_CONTEXT_KEYS:
+                raise ValueError('Invalid refine restore key')
+            for pair in (values[key], review[key]):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not isinstance(pair[0], bool):
+                    raise ValueError('Invalid refine presence value')
+        previous = deepcopy(self._cache)
+        for key, (present, value) in state["values"].items():
+            target = self._cache if key in WRITABLE_CONTEXT_KEYS else self._custom_context()
+            if present:
+                target[key] = deepcopy(value)
+            else:
+                target.pop(key, None)
+            found, raw = state["review"][key]
+            if found:
+                self._review_context()[key] = deepcopy(raw)
+            else:
+                self._review_context().pop(key, None)
+        self._cache["workflow_approval"] = deepcopy(state["workflow_approval"])
+        try:
+            await self._sync_to_db()
+        except BaseException:
+            self._cache = previous
+            raise
+
     async def record_workflow_approval(self, approval: Optional[Dict]) -> None:
+        await self._ensure_loaded()
+        previous = deepcopy(self._cache.get("workflow_approval"))
         self._cache["workflow_approval"] = deepcopy(approval)
-        await self._sync_to_db()
+        try:
+            await self._sync_to_db()
+        except BaseException:
+            self._cache["workflow_approval"] = previous
+            raise
 
     async def update_requirements(self, requirements: Dict):
         """Update requirements after requirements phase"""
@@ -482,25 +574,14 @@ class SharedContext:
         await self._sync_to_db()
 
     async def record_deployment_result(self, deployment: Dict, deploy_error: Optional[Any] = None):
-        """Append a DeploymentSummary result and update deploy_status/deploy_error."""
-        deployments = list(self._cache.get("deployments", []))
-        dep_id = deployment.get("deployment_id")
-        if dep_id:
-            updated = False
-            for idx, existing in enumerate(deployments):
-                if isinstance(existing, dict) and existing.get("deployment_id") == dep_id:
-                    deployments[idx] = deployment
-                    updated = True
-                    break
-            if not updated:
-                deployments.append(deployment)
-        else:
-            deployments.append(deployment)
-        self._cache["deployments"] = deployments
-        status = deployment.get("status") or "failed"
-        self._cache["deploy_status"] = status
-        self._cache["deploy_error"] = deploy_error
-        await self._sync_to_db()
+        """Store one write of a DeploymentSummary; the project's deploy status and error
+        follow the latest write."""
+        await self.storage.record_deployment(self.project_id, deployment, deploy_error)
+        await self.load_deploy_state()
+
+    async def load_deploy_state(self) -> Dict[str, Any]:
+        self._deploy_state = await self.storage.get_deploy_state(self.project_id)
+        return self._deploy_state
     
     def get_full_context(self) -> Dict:
         """
@@ -514,6 +595,7 @@ class SharedContext:
                 self._cache,
                 [],  # Empty - use get_full_context_async() for messages
                 self._get_legacy_artifacts(),
+                self._deploy_state,
             )
         )
 
@@ -600,6 +682,7 @@ class SharedContext:
                     self._cache,
                     conversation,
                     self._get_legacy_artifacts(),
+                    self._deploy_state,
                 ),
                 "project_attachments": project_attachments,
                 "tenant_artifacts": tenant_artifacts,
@@ -732,7 +815,12 @@ class SharedContext:
 
     def export_state(self) -> Dict:
         """Export snapshot-ready state."""
-        return self.get_full_context()
+        state = self.get_full_context()
+        # A rewind keeps the deploy state: the app it describes keeps running.
+        for key in DEPLOY_STATE_KEYS:
+            state.pop(key, None)
+        state["_review_context"] = deepcopy(self._review_context())
+        return state
     
     async def import_state(self, state: Dict):
         """Restore state from snapshot and persist to DB."""
@@ -749,12 +837,14 @@ class SharedContext:
             "custom_context",
             # DEPRECATED compatibility for legacy snapshots only.
             "artifacts",
-            "deploy_status",
-            "deploy_error",
-            "deployments",
         ):
             if k in state:
                 self._cache[k] = state[k]
+        if "_review_context" in state:
+            review_context = state["_review_context"]
+            self._cache["_review_context"] = (
+                deepcopy(review_context) if isinstance(review_context, dict) else {}
+            )
         await self._sync_to_db()
         self._loaded = True  # Mark as loaded (Bulletproof Persistence)
     
@@ -852,7 +942,7 @@ class SharedContext:
     
     def get_all(self) -> Dict[str, Any]:
         """Get complete context"""
-        return self._cache.copy()
+        return {**self._cache, "workflow_approval": self.read_context_key("workflow_approval")}
 
     def _get_legacy_artifacts(self) -> List[Dict[str, Any]]:
         """Return legacy context artifacts for backward compatibility only."""
@@ -860,6 +950,8 @@ class SharedContext:
 
     def get(self, key: str, default: Any = None) -> Any:
         """Get specific key from context (sync - uses cached state)"""
+        if key == "workflow_approval":
+            return self.read_context_key(key, default)
         return self._cache.get(key, default)
     
     async def get_async(self, key: str, default: Any = None) -> Any:
@@ -870,7 +962,7 @@ class SharedContext:
         Use this in async contexts where you need guaranteed fresh data.
         """
         await self._ensure_loaded()
-        return self._cache.get(key, default)
+        return self.get(key, default)
     
     async def _ensure_loaded(self) -> None:
         """
@@ -975,6 +1067,7 @@ class SharedContext:
     async def load_from_db(self):
         """Load context from database (per-run if run_id is set)"""
         data = await self.storage.load_context(self.project_id, run_id=self.run_id)
+        self._cache["workflow_approval"] = None
         if data:
             self._cache = {**self._cache, **data}
             self._custom_context()
@@ -989,6 +1082,7 @@ class SharedContext:
                     self.project_id, self.run_id,
                 )
                 self._cache["workflow_approval"] = None
+        await self.load_deploy_state()
         self._loaded = True  # Mark as loaded (Bulletproof Persistence)
     
     async def truncate_conversation(self, before_index: int) -> None:

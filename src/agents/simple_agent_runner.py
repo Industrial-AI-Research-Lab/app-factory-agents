@@ -15,6 +15,7 @@ from agents.vision_tool_result import (
 )
 from llm.async_buffer import AsyncBuffer
 from agents.tool_failure_budget import ToolFailureBudget
+from telemetry.tool_call_logs import tool_call_log_scope
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +23,7 @@ ToolHandler = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 
 _STRAY_CANCEL = (
     "{name} did not complete: an underlying connection was torn down. "
-    "Outcome is unknown — do not retry the same side-effecting call."
+    "Outcome is unknown."
 )
 
 
@@ -231,6 +232,7 @@ class SimpleAgentRunner:
                     "usage": resp_dict.get("usage"),
                     "error": error,
                     "response_id": resp_dict.get("response_id"),
+                    "cache": resp_dict.get("cache"),
                 },
             }
             await self.agent_llm_calls_store.insert_call(doc)
@@ -367,17 +369,11 @@ class SimpleAgentRunner:
                     # After a live session the side-effect may already apply.
                     if self._is_cancelled():
                         raise
-                    from orchestration.workflow_task_lifecycle import raise_if_tool_outcome_unknown
-
-                    raise_if_tool_outcome_unknown(
-                        {
-                            "status": "error",
-                            "error": _STRAY_CANCEL.format(name=name),
-                            "outcome_unknown": True,
-                        },
-                        name,
-                        tc.id,
-                    )
+                    return tc, {
+                        "status": "error",
+                        "error": _STRAY_CANCEL.format(name=name),
+                        "outcome_unknown": True,
+                    }
                 except Exception as e:
                     if self._is_cancelled():
                         raise RuntimeError("Cancelled") from e
@@ -391,51 +387,37 @@ class SimpleAgentRunner:
                     self.tool_handler({"tool": name, "args": args, "tool_call_id": tc.id}),
                     f"tool_handler:{name}",
                 )
-                from orchestration.workflow_task_lifecycle import (
-                    raise_if_session_unavailable,
-                    raise_if_tool_outcome_unknown,
-                )
+                from orchestration.workflow_task_lifecycle import raise_if_session_unavailable
 
                 raise_if_session_unavailable(result, name, tc.id)
-                raise_if_tool_outcome_unknown(result, name, tc.id)
                 return tc, result
             except asyncio.CancelledError:
                 if self._is_cancelled():
                     raise
-                from orchestration.workflow_task_lifecycle import raise_if_tool_outcome_unknown
-
-                raise_if_tool_outcome_unknown(
-                    {
-                        "status": "error",
-                        "error": _STRAY_CANCEL.format(name=name),
-                        "outcome_unknown": True,
-                    },
-                    name,
-                    tc.id,
-                )
+                return tc, {
+                    "status": "error",
+                    "error": _STRAY_CANCEL.format(name=name),
+                    "outcome_unknown": True,
+                }
             except Exception as e:
-                from orchestration.workflow_task_lifecycle import (
-                    ExternalToolOutcomeUnknownError,
-                    SessionUnavailableStopError,
-                )
+                from orchestration.workflow_task_lifecycle import SessionUnavailableStopError
 
-                if isinstance(
-                    e, (ExternalToolOutcomeUnknownError, SessionUnavailableStopError)
-                ):
+                if isinstance(e, SessionUnavailableStopError):
                     raise
                 if self._is_cancelled():
                     raise RuntimeError("Cancelled") from e
                 return tc, {"status": "error", "error": str(e)}
 
-        if self.tool_failure_budget.limit is not None:
-            results = []
-            for tc in batch:
-                self.tool_failure_budget.check()
-                pair = await _run_one(tc)
-                self.tool_failure_budget.record(tc.function.name, pair[1])
-                results.append(pair)
-            return results
-        return await asyncio.gather(*[_run_one(tc) for tc in batch])
+        with tool_call_log_scope(None):
+            if self.tool_failure_budget.limit is not None:
+                results = []
+                for tc in batch:
+                    self.tool_failure_budget.check()
+                    pair = await _run_one(tc)
+                    self.tool_failure_budget.record(tc.function.name, pair[1])
+                    results.append(pair)
+                return results
+            return await asyncio.gather(*[_run_one(tc) for tc in batch])
 
 
 def _split_parallelizable(tool_calls: Sequence[Any]) -> List[List[Any]]:
@@ -445,6 +427,7 @@ def _split_parallelizable(tool_calls: Sequence[Any]) -> List[List[Any]]:
         "glob",
         "todo_read",
         "web_search",
+        "tavily_search",
         "task",
     }
 

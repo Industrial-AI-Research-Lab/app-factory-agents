@@ -7,26 +7,9 @@ conversation:
   locator record alone (zero S3 traffic);
 - ``archive_query`` — regex over the normalized line-oriented twin, streamed
   from object storage with constant memory and explicit bounds;
-- ``archive_fetch`` — downloads into the sandbox at
-  ``/tmp/AppFactory-archive/<ref>`` for local grep/jq/python processing of objects
-  too big to route through the backend (design target 20 GB on an 8 GB
-  backend). It returns only once the file is on disk, so there is nothing to
-  poll. The backend mints a presigned GET that lives just longer than the
-  download it authorizes and hands it to the SANDBOX inside the command; the
-  tool result carries only the path and byte count — the URL never enters the
-  LLM context (captures, summaries and chat all persist that context, so a URL
-  there is a leaked capability).
-
-  It does still ride in on the command line, and container-use writes every
-  command it runs into a git note on the host, which ``cu log`` prints back.
-  Signed URLs are stripped from that output before anything publishes it
-  (``sandbox/container_manager.scrub_signed_urls``), which covers the API
-  response, the automatic run-end snapshot in Mongo and the UI — but NOT the
-  note on the host's own disk. Keeping it off the command line altogether needs
-  the URL written to a file that curl reads with ``-K``; that is not done yet
-  because a file written to the wrong place is committed to the host repo
-  permanently, which is worse than the note, and confirming where container-use
-  puts it needs a live sandbox.
+- ``archive_fetch`` — transfers a stored result into the sandbox at
+  ``/tmp/AppFactory-archive/<ref>`` without holding the complete file in memory.
+  It returns the local path and byte count after the file is ready.
 
 Attach policy: these schemas are injected per-request only when the (project,
 run) already has at least one archive ref — deliberately outside the per-agent
@@ -36,12 +19,9 @@ agent's effective allowlist containing ``bash`` or ``read`` (AppFactory-315):
 without a sandbox file reader the download is unusable, so tool-only agents
 get inspect+query only.
 
-Ownership: every entry point resolves the ref and requires
-``record.project_id == caller's project`` BEFORE any storage work. A presigned
-URL is a bearer capability — minted for the wrong object it bypasses every
-later check for its whole TTL — so the order here is the security invariant,
-not a style choice. ``record.tenant_id`` is never the authority (absent
-tenants collapse to ``__root__``; ADR-0005).
+Ownership: every entry point checks the archive ref's project before storage
+access. A tenant identifier alone does not authorize an archive ref since
+unscoped tenants collapse to ``__root__`` (ADR 0005).
 """
 
 from __future__ import annotations
@@ -50,7 +30,6 @@ import asyncio
 import json
 import logging
 import os
-import shlex
 import sys
 from copy import deepcopy
 from typing import Any, Dict, Optional
@@ -62,7 +41,13 @@ from typing import Any, Dict, Optional
 # module bounds each match internally via its timeout parameter.
 import regex
 
+from sandbox.s3_transfer import SandboxS3MissingError, SandboxS3TransferError
 from storage.archive_store import DEFAULT_SPILL_THRESHOLD_BYTES
+from tools.storage_download import (
+    expected_object_size,
+    sandbox_download_error,
+    sandbox_provision_lock_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,19 +65,8 @@ _QUERY_CEILING_MARGIN_SECONDS = 60
 # A backstop against a wedged transfer, not a service level — a multi-GB
 # archive over a slow link is a legitimate download. An hour covers the 20 GB
 # design target at ~6 MB/s; a day covered it at 240 KB/s and cost a day of a
-# held sandbox when an endpoint stalled instead. Deployments do not set the
-# env var (checked), so this number is the one that actually applies, and two
-# things scale with it: how long a stalled fetch parks the run, and how long
-# the signed URL it minted stays usable.
+# held sandbox when an endpoint stalled instead.
 DEFAULT_FETCH_TIMEOUT_SECONDS = 3_600.0
-# How much longer than the download its signed URL stays valid. Derived from the
-# budget rather than set on its own: the URL exists only to authorize this one
-# transfer, so a separate setting could only ever contradict it — and whichever
-# was shorter would silently win.
-_FETCH_TTL_SLACK_SECONDS = 60
-# The backend's own deadline, sitting above curl's. Twice the budget because the
-# retry window plus one last attempt can reach that; it must never fire first,
-# which would kill downloads that were going to succeed.
 _FETCH_CEILING_FACTOR = 2
 _FETCH_CEILING_MARGIN_SECONDS = 300
 
@@ -140,11 +114,7 @@ import regex
 regex.compile(sys.stdin.buffer.read().decode("utf-8", "replace"))
 """ % (_COMPILE_PROBE_MEMORY_BYTES, _COMPILE_PROBE_MEMORY_BYTES)
 _BOUNDED_REPEAT_RE = regex.compile(r"\{(\d+)(?:,(\d*))?\}")
-# Public: tool_dispatcher exempts this path from its bash-grep redirect (the
-# indexed grep tool's walk is rooted in the workdir and can never reach these
-# files, so "use the grep tool" would be a dead end here).
 ARCHIVE_FETCH_DIR = "/tmp/AppFactory-archive"
-_STDERR_SNIPPET_MAX = 300
 
 # One error for both "no such ref" and "someone else's ref": a distinguishable
 # answer would let guessed ref_ids enumerate other projects' archives.
@@ -177,7 +147,9 @@ _SCHEMAS = [
                 "Regex-search an archived result line by line without loading it "
                 "into the conversation. Returns matching lines with a total count. "
                 "Works on the normalized representation (text / NDJSON / pretty "
-                "JSON). For heavy processing of the whole object use archive_fetch."
+                "JSON / json_paths: lines {\"<jq path>\": <value>}, an object too "
+                "long for one line cut into lines of its consecutive keys). For "
+                "heavy processing of the whole object use archive_fetch."
             ),
             "parameters": {
                 "type": "object",
@@ -227,7 +199,9 @@ _QUERY_DESCRIPTION_NO_FETCH = (
     "Regex-search an archived result line by line without loading it "
     "into the conversation. Returns matching lines with a total count. "
     "Works on the normalized representation (text / NDJSON / pretty "
-    "JSON). Prefer targeted patterns over broad scans of large objects."
+    "JSON / json_paths: lines {\"<jq path>\": <value>}, an object too "
+    "long for one line cut into lines of its consecutive keys). Prefer "
+    "targeted patterns over broad scans of large objects."
 )
 
 
@@ -277,12 +251,6 @@ def _env_float(name: str, default: float) -> float:
 
 
 def _fetch_budget_seconds(override: Optional[float] = None) -> float:
-    """Seconds curl may spend on one archive_fetch.
-
-    Floored at 1 because curl reads `--max-time 0` as "no limit" — without the
-    floor, the tightest setting an operator can express becomes an unbounded
-    download once int() truncates it.
-    """
     raw = override if override is not None else _env_float(
         "ARCHIVE_FETCH_TIMEOUT_SECONDS", DEFAULT_FETCH_TIMEOUT_SECONDS
     )
@@ -309,14 +277,7 @@ def query_ceiling_seconds() -> float:
 
 
 def fetch_ceiling_seconds() -> float:
-    """How long the backend waits for archive_fetch before giving up on it.
-
-    curl's own limit only fires if the sandbox is alive and running the shell we
-    handed it. A sandbox that is still up but has stopped answering leaves the
-    backend waiting on a reply that never arrives, and the layers in between
-    have no deadline of their own. This is the one timer that survives that,
-    because none of it lives inside the container.
-    """
+    """Keep provisioning and storage metadata calls inside the outer deadline."""
     return _fetch_budget_seconds() * _FETCH_CEILING_FACTOR + _FETCH_CEILING_MARGIN_SECONDS
 
 
@@ -413,35 +374,14 @@ def _env_int(name: str, default: int) -> int:
 def _trailing_byte_count(stdout: str) -> Optional[int]:
     """The `wc -c` count from sandbox output, or None if it never printed one.
 
-    container-use appends its own prose trailer ("Any changes to the container
-    workdir…") after the command's output, so the last line is not the count;
-    scan upward for the last all-digit line instead. The isascii() guard keeps
-    int() from raising on characters like '²', which isdigit() accepts.
+    The isascii() guard keeps int() from raising on characters like '²', which
+    isdigit() accepts.
     """
     for line in reversed(stdout.splitlines()):
         token = line.strip()
         if token.isascii() and token.isdigit():
             return int(token)
     return None
-
-
-def _fetch_soft_error(message: str, exec_res: Any = None) -> Dict[str, Any]:
-    """Sandbox download soft-fail with infra labels for the terminal gate.
-
-    execute_in_container may already set error_type (e.g. unavailable); keep it.
-    Untyped soft-fail must not look like domain tool failure (COMPLETED after done).
-    """
-    out: Dict[str, Any] = {"status": "error", "error": message}
-    if isinstance(exec_res, dict):
-        if exec_res.get("error_type"):
-            out["error_type"] = exec_res["error_type"]
-        if exec_res.get("outcome_unknown"):
-            out["outcome_unknown"] = exec_res["outcome_unknown"]
-        if "exit_code" in exec_res:
-            out["exit_code"] = exec_res["exit_code"]
-    if "error_type" not in out and "outcome_unknown" not in out:
-        out["error_type"] = "unavailable"
-    return out
 
 
 async def _authorized_record(archive_store, project_id: Optional[str], ref_id: Any) -> Optional[Dict[str, Any]]:
@@ -702,7 +642,7 @@ async def query_ref(
             "as non-matching — a match there may have been missed; simplify the "
             "pattern (avoid nested quantifiers) or use archive_fetch"
         )
-    if rep.get("kind") in ("pretty_json", "ndjson"):
+    if rep.get("kind") in ("pretty_json", "ndjson", "json_paths"):
         notes.append(
             "the searchable copy is JSON-encoded: newlines inside string values "
             "are \\n escape sequences on a single line, so ^/$ anchors match "
@@ -776,6 +716,8 @@ async def fetch_ref(
                 "[ARCHIVE_TOOLS] fetch could not start a sandbox for %s: %s", project_id, exc
             )
             created = None
+        if locked := sandbox_provision_lock_error("archive_fetch", created, project_id=project_id):
+            return locked
         if not (created or {}).get("environment_id"):
             return {
                 "status": "error",
@@ -785,38 +727,31 @@ async def fetch_ref(
                 ),
                 "error_type": "unavailable",
             }
-        # Put the project's files back, exactly as the executor does when IT
-        # creates a container. This tool does not need them — it writes outside
-        # the workdir — but creating the container is what makes every later
-        # tool see one as ready, and those tools do need them. Skipping this
-        # would hand the next step an empty workdir with nothing left to notice
-        # it was never filled.
-        if storage is not None:
-            try:
-                restored = await container_manager.restore_container_from_context(
-                    project_id, storage
-                )
-                logger.info(
-                    "[ARCHIVE_TOOLS] fetch started a sandbox for %s, restored %s files",
-                    project_id, restored,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "[ARCHIVE_TOOLS] fetch could not restore files for %s: %s", project_id, exc
-                )
-
-    # Existence BEFORE minting: presigning a vanished object would hand the
-    # agent a dead capability and a confusing curl 404 inside the sandbox.
-    # Both S3 calls are wrapped: botocore error text embeds the full request
-    # URL (endpoint host, bucket, tenant/project/run/ref key), and an
-    # unwrapped exception reaches the executor catch-all, which str()s it
-    # into model context — same invariant as maybe_spill's put handler.
     try:
         head = await archive_store.head_blob(object_key)
     except Exception as exc:
         logger.error("[ARCHIVE_TOOLS] fetch head failed for %s: %s", record["_id"], exc)
         return {"status": "error", "error": "archive_fetch: archive storage unavailable", "error_type": "unavailable"}
-    if head is None:
+
+    dest = f"{ARCHIVE_FETCH_DIR}/{record['_id']}" + (".norm" if representation == "normalized" else "")
+    downloaded = None
+    if head is not None:
+        try:
+            downloaded = await container_manager.fetch_storage_object(
+                project_id,
+                archive_store,
+                object_key,
+                dest,
+                expected_size=expected_object_size(head, size_bytes),
+                timeout_seconds=_fetch_budget_seconds(budget_seconds),
+            )
+        except SandboxS3MissingError:
+            # The object can expire between HEAD and GET.
+            pass
+        except SandboxS3TransferError as exc:
+            return sandbox_download_error("archive_fetch", exc, project_id=project_id)
+
+    if downloaded is None:
         return {
             "status": "error",
             "error": (
@@ -824,76 +759,6 @@ async def fetch_ref(
                 "(most likely expired by retention); its metadata remains via archive_inspect"
             ),
         }
-
-    budget = _fetch_budget_seconds(budget_seconds)
-    # Sized to the transfer it authorizes. A TTL configured apart from the
-    # budget could be shorter than the download, and the shorter number wins
-    # silently — a 24h budget under a stale 10-minute TTL is really 10 minutes.
-    # The same factor the fetch ceiling uses, for the same reason: --retry-max-time
-    # only bounds when the LAST attempt may START, so that attempt can begin just
-    # under the budget and run a full budget more. Signing for one budget would
-    # let the signature die mid-transfer on exactly the slow, retried downloads
-    # this budget exists to allow.
-    ttl = int(budget) * _FETCH_CEILING_FACTOR + _FETCH_TTL_SLACK_SECONDS
-    try:
-        url = await archive_store.presign_get(object_key, ttl)
-    except Exception as exc:
-        logger.error("[ARCHIVE_TOOLS] fetch presign failed for %s: %s", record["_id"], exc)
-        return {"status": "error", "error": "archive_fetch: failed to prepare the download", "error_type": "unavailable"}
-
-    dest = f"{ARCHIVE_FETCH_DIR}/{record['_id']}" + (".norm" if representation == "normalized" else "")
-    q = shlex.quote
-    # Graded on the byte count, not the exit code: the sandbox rewrites the
-    # shell's status, so a curl that wrote nothing still comes back 0 (probed).
-    # `;` before wc rather than `&&` — the count must run even when curl fails,
-    # because a missing file printing 0 IS the failure signal.
-    # Downloading outside /workdir is deliberate: a file written there is
-    # committed to a git repo on the host and survives `rm` forever (measured).
-    # Both curl limits are required. --max-time bounds ONE attempt and --retry
-    # restarts that clock, so --retry alone permits four full budgets: measured,
-    # a 2s budget against a stalled server ran 15s over 4 connections.
-    # --retry-max-time bounds the retry window itself.
-    command = (
-        f"mkdir -p {q(ARCHIVE_FETCH_DIR)} && rm -f {q(dest)} && "
-        f"curl -fsSL --retry 3 --retry-max-time {int(budget)} "
-        f"--max-time {int(budget)} -o {q(dest)} {q(url)}; "
-        f"wc -c < {q(dest)} 2>/dev/null || echo 0"
-    )
-    exec_res = await container_manager.execute_in_container(project_id, command)
-    # Scrub BEFORE truncating: the presigned URL is longer than the snippet cap,
-    # so cutting first can sever it — then `.replace(url, …)` misses and the
-    # surviving head (endpoint+bucket+key) reaches LLM context.
-    stderr = str((exec_res or {}).get("stderr") or "").replace(url, "<presigned-url>")[:_STDERR_SNIPPET_MAX]
-    downloaded = _trailing_byte_count(str((exec_res or {}).get("stdout") or ""))
-
-    if downloaded is None:
-        logger.error("[ARCHIVE_TOOLS] fetch %s: no byte count in sandbox output", record["_id"])
-        return _fetch_soft_error(
-            f"archive_fetch: sandbox download produced no byte count: {stderr}",
-            exec_res,
-        )
-    if downloaded == 0:
-        return _fetch_soft_error(
-            f"archive_fetch: sandbox download wrote no bytes: {stderr}",
-            exec_res,
-        )
-    # Compare against the object's OWN length, not the database's. The stored
-    # size is an advisory index written when the result was archived and can
-    # disagree with the bytes actually in the bucket; trusting it would reject a
-    # perfectly good download as short, and a retry would fail the same way.
-    expected = head.get("ContentLength") if isinstance(head, dict) else None
-    if not isinstance(expected, int) or isinstance(expected, bool) or expected <= 0:
-        expected = size_bytes if isinstance(size_bytes, int) else None
-    if expected is not None and downloaded != expected:
-        # A short file is the shape a killed or timed-out curl leaves behind, and
-        # it is indistinguishable from a complete one by every other signal.
-        return _fetch_soft_error(
-            (
-                f"archive_fetch: incomplete download — {downloaded} of {expected} bytes. "
-                f"Retry archive_fetch, or use archive_query to search without downloading. {stderr}"
-            ),
-            exec_res,
-        )
 
     note = (
         f"Ready: the full result is a file in your sandbox at {dest} ({downloaded} bytes). "

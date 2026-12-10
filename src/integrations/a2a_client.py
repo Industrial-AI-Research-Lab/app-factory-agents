@@ -1337,6 +1337,23 @@ class A2AClient:
         )
         return serialized
 
+    async def tasks_get_status(
+        self, server_id: str, tenant_id: str, task_id: str
+    ) -> Dict[str, Any]:
+        config, _, sdk_client = await self._get_runtime_snapshot(
+            server_id, tenant_id
+        )
+        request = GetTaskRequest()
+        request.tenant = tenant_id
+        request.id = task_id
+        call_context = build_call_context(
+            timeout=float(config["request_timeout_seconds"])
+        )
+        task = await sdk_client.get_task(request, context=call_context)
+        if not task:
+            return {}
+        return {"id": task.id, "status": {"state": TaskState.Name(task.status.state)}}
+
     @staticmethod
     def _serialize_parts(parts) -> List[Dict[str, Any]]:
         """Convert protobuf Part oneof values to JSON-serializable dicts.

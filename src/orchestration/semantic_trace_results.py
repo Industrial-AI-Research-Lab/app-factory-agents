@@ -39,13 +39,13 @@ def select_agent_result(attempt: dict, rows: list[dict], *, closed_attempt_count
 
 def add_result(graph: Any, parent_id: str, run_id: str | None, stable_id: str, *, source: str,
                source_message_id: str | None, status: str = "completed", sequence: int | None = None,
-               correlation: str = "exact") -> str:
+               correlation: str = "exact", sort_key: tuple[datetime, str] | None = None) -> str:
     node_id = f"result:{stable_id}"
     recorded = source_message_id is not None
     graph.node(node_id=node_id, node_type="result", parent_id=parent_id, run_id=run_id,
                title="Result", summary="available" if recorded else "not recorded",
                details={"display_status": status, "result_source": source if recorded else "not_recorded",
                         "source_message_id": source_message_id, "payload_available": recorded},
-               correlation=correlation if recorded else "inferred", sequence=sequence)
+               correlation=correlation if recorded else "inferred", sequence=sequence, sort_key=sort_key)
     graph.edge(parent_id, node_id, "produced", correlation if recorded else "inferred")
     return node_id

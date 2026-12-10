@@ -48,6 +48,11 @@ class EventSchema:
     
     # Snapshot lifecycle
     SNAPSHOT_CREATED = "snapshot_created"
+
+    # A project's own sandbox opened, or was saved and removed. The project page reads the
+    # sandbox's files again on these; nothing else says when those files go away.
+    SANDBOX_OPENED = "sandbox_opened"
+    SANDBOX_CLOSED = "sandbox_closed"
     
     # Agent events
     TASK_ASSIGNED = "task_assigned"

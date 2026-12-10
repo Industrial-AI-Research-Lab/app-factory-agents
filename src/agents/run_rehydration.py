@@ -15,6 +15,7 @@ run without usable records degrades to today's fresh re-run.
 """
 
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from storage.message_store import TOOL_LEDGER_TYPES, pair_tool_records
@@ -28,6 +29,12 @@ logger = logging.getLogger(__name__)
 # An assistant final lands immediately after its attempt's records, so it is
 # always near the tail; 50 leaves room for system/user chatter around it.
 _COMPLETION_SCAN_MESSAGES = 50
+# Only the calls that hung at a loss get a recovery result, a handful at most,
+# so the first real result after the previous loss sits well inside 50.
+_PROGRESS_SCAN_RECORDS = 50
+# The first loss of an attempt continues it; another one with nothing finished
+# in between would only resume it into whatever keeps killing it.
+RUNTIME_LOSSES_BEFORE_STOP = 2
 
 
 def _record_task_id(record: Dict[str, Any]) -> Optional[str]:
@@ -66,6 +73,11 @@ async def find_interrupted_attempt(
     Records with task_id=None (written before the attempt id was wired
     through) can't be grouped into an attempt — treat as nothing to resume
     rather than fusing unrelated phases into one fake attempt.
+
+    A map node runs its item tasks side by side under one node id, so
+    ``hanging`` is collected from every unfinished task of that node, not
+    only the newest; ``pairs`` stay the newest task's, the attempt the node
+    re-enters.
     """
     journal = await message_store.get_messages(
         project_id,
@@ -78,9 +90,11 @@ async def find_interrupted_attempt(
         return None
 
     last_task_id = None
+    node_id = None
     for record in reversed(journal):
         if record.get("type") == "tool_call" and _record_node_id(record):
             last_task_id = _record_task_id(record)
+            node_id = _record_node_id(record)
             break
     if not last_task_id:
         return None
@@ -98,9 +112,9 @@ async def find_interrupted_attempt(
         tail=True,
         limit=_COMPLETION_SCAN_MESSAGES,
     )
-    for msg in finals:
-        if (msg.get("metadata") or {}).get("task_id") == last_task_id:
-            return None
+    final_task_ids = {(msg.get("metadata") or {}).get("task_id") for msg in finals}
+    if last_task_id in final_task_ids:
+        return None
 
     approvals_after = await message_store.get_messages(
         project_id,
@@ -113,7 +127,19 @@ async def find_interrupted_attempt(
         return None
 
     pairs = pair_tool_records(attempt_records)
-    hanging = [p for p in pairs if p.get("call") and not p.get("result")]
+    finished = set(completed_task_ids or ()) | final_task_ids
+    node_task_ids = {last_task_id} | {
+        _record_task_id(r)
+        for r in journal
+        if r.get("type") == "tool_call"
+        and _record_node_id(r) == node_id
+        and _record_task_id(r)
+        and _record_task_id(r) not in finished
+    }
+    node_pairs = pair_tool_records(
+        [r for r in journal if _record_task_id(r) in node_task_ids]
+    )
+    hanging = [p for p in node_pairs if p.get("call") and not p.get("result")]
 
     agent_id = None
     workflow_node_id = None
@@ -129,15 +155,61 @@ async def find_interrupted_attempt(
         "pairs": [p for p in pairs if p.get("call") and p.get("result")],
         "hanging": hanging,
         "last_sequence": last_sequence,
+        # Also covers a delegated agent's records, which come after the parent's
+        # last one, so tools finished before a loss never count as progress after it.
+        "journal_sequence": max(r.get("sequence", 0) for r in journal),
     }
 
 
-def attempt_has_outcome_unknown(attempt: Dict[str, Any]) -> bool:
-    """True when closed tool pairs carry an outcome_unknown recovery marker."""
-    for pair in attempt.get("pairs") or []:
-        result_data = (pair.get("result") or {}).get("data") or {}
-        inner = result_data.get("result") or {}
-        if inner.get("outcome_unknown"):
+async def next_runtime_loss(
+    message_store,
+    project_id: str,
+    run: Dict[str, Any],
+    attempt: Dict[str, Any],
+    *,
+    cause: str,
+) -> Dict[str, Any]:
+    """The run's ``runtime_loss`` record once ``attempt`` has lost its runtime.
+
+    The count goes up only when the previous loss was at the same attempt and
+    no tool of the run finished since. A result written by restart recovery
+    only closes a call that never finished, so it is not progress.
+    """
+    previous = run.get("runtime_loss")
+    previous = previous if isinstance(previous, dict) else {}
+    stored_count = previous.get("count")
+    stored_sequence = previous.get("journal_sequence")
+    count = 1
+    if previous.get("task_id") == attempt["task_id"] and not await _tool_finished_since(
+        message_store,
+        project_id,
+        run["run_id"],
+        stored_sequence if isinstance(stored_sequence, int) else 0,
+    ):
+        count += stored_count if isinstance(stored_count, int) and stored_count > 0 else 0
+    return {
+        "task_id": attempt["task_id"],
+        "node_id": attempt.get("workflow_node_id"),
+        "count": count,
+        "journal_sequence": attempt["journal_sequence"],
+        "cause": cause,
+        "at": datetime.now(timezone.utc),
+    }
+
+
+async def _tool_finished_since(
+    message_store, project_id: str, run_id: str, after_sequence: int
+) -> bool:
+    results = await message_store.get_messages(
+        project_id,
+        run_id=run_id,
+        only_types=["tool_result"],
+        after_sequence=after_sequence,
+        limit=_PROGRESS_SCAN_RECORDS,
+    )
+    for record in results:
+        result = (record.get("data") or {}).get("result")
+        if not (isinstance(result, dict) and "recovery" in result):
             return True
     return False
 

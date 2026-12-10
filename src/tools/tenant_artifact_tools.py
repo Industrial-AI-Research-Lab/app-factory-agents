@@ -1,31 +1,25 @@
-"""Agent tools for tenant-shared artifacts.
-
-``tenant_artifact_list`` is Mongo-only. ``tenant_artifact_fetch`` mints a
-presigned GET only after tenant ownership, then curls into
-``/tmp/AppFactory-files/tenant-artifacts`` (outside /workdir). The URL never
-enters the tool result.
-"""
-
 from __future__ import annotations
 
 import logging
 import os
-import shlex
 from copy import deepcopy
 from typing import Any, Dict, Optional
 
+from sandbox.s3_transfer import SandboxS3MissingError, SandboxS3TransferError
 from storage.file_attachment_store import FileAttachmentStore
 from storage.file_blob_store import FileBlobStore
-from tools.archive_tools import _trailing_byte_count, _fetch_soft_error
+from tools.storage_download import (
+    expected_object_size,
+    sandbox_download_error,
+    sandbox_provision_lock_error,
+)
 
 logger = logging.getLogger(__name__)
 
 TENANT_ARTIFACT_TOOL_IDS = ("tenant_artifact_list", "tenant_artifact_fetch")
 TENANT_ARTIFACT_FETCH_DIR = "/tmp/AppFactory-files/tenant-artifacts"
 _DENIED_ERROR = "unknown or inaccessible artifact_id"
-_STDERR_SNIPPET_MAX = 300
 DEFAULT_FETCH_TIMEOUT_SECONDS = 120.0
-_FETCH_TTL_SLACK_SECONDS = 60
 _FETCH_CEILING_FACTOR = 2
 _FETCH_CEILING_MARGIN_SECONDS = 60
 
@@ -188,17 +182,14 @@ async def fetch_tenant_artifact(
         except Exception as exc:
             logger.error("[TENANT_ARTIFACT] fetch could not start a sandbox for %s: %s", project_id, exc)
             created = None
+        if locked := sandbox_provision_lock_error("tenant_artifact_fetch", created, project_id=project_id):
+            return locked
         if not (created or {}).get("environment_id"):
             return {
                 "status": "error",
                 "error": "tenant_artifact_fetch: could not start a sandbox for this project",
                 "error_type": "unavailable",
             }
-        try:
-            await container_manager.restore_container_from_context(project_id, storage)
-        except Exception as exc:
-            logger.warning("[TENANT_ARTIFACT] fetch could not restore files for %s: %s", project_id, exc)
-
     try:
         head = await blob_store.head_blob(object_key)
     except Exception as exc:
@@ -207,50 +198,20 @@ async def fetch_tenant_artifact(
     if head is None:
         return _denied()
 
-    budget = _fetch_budget_seconds()
-    ttl = int(budget) * _FETCH_CEILING_FACTOR + _FETCH_TTL_SLACK_SECONDS
-    try:
-        url = await blob_store.presign_get(object_key, ttl)
-    except Exception as exc:
-        logger.error("[TENANT_ARTIFACT] fetch presign failed artifact=%s: %s", artifact_id, exc)
-        return {
-            "status": "error",
-            "error": "tenant_artifact_fetch: failed to prepare the download",
-            "error_type": "unavailable",
-        }
-
     dest = f"{TENANT_ARTIFACT_FETCH_DIR}/{_dest_name(doc)}"
-    q = shlex.quote
-    command = (
-        f"mkdir -p {q(TENANT_ARTIFACT_FETCH_DIR)} && rm -f {q(dest)} && "
-        f"curl -fsSL --retry 3 --retry-max-time {int(budget)} "
-        f"--max-time {int(budget)} -o {q(dest)} {q(url)}; "
-        f"wc -c < {q(dest)} 2>/dev/null || echo 0"
-    )
-    exec_res = await container_manager.execute_in_container(project_id, command)
-    stderr = str((exec_res or {}).get("stderr") or "").replace(url, "<presigned-url>")[:_STDERR_SNIPPET_MAX]
-    downloaded = _trailing_byte_count(str((exec_res or {}).get("stdout") or ""))
-
-    if downloaded is None:
-        return _fetch_soft_error(
-            f"tenant_artifact_fetch: sandbox download produced no byte count: {stderr}",
-            exec_res,
+    try:
+        downloaded = await container_manager.fetch_storage_object(
+            project_id,
+            blob_store,
+            object_key,
+            dest,
+            expected_size=expected_object_size(head, doc.get("size_bytes")),
+            timeout_seconds=_fetch_budget_seconds(),
         )
-    if downloaded == 0:
-        return _fetch_soft_error(
-            f"tenant_artifact_fetch: sandbox download wrote no bytes: {stderr}",
-            exec_res,
-        )
-    expected = head.get("ContentLength") if isinstance(head, dict) else None
-    if not isinstance(expected, int) or isinstance(expected, bool) or expected <= 0:
-        expected = doc.get("size_bytes") if isinstance(doc.get("size_bytes"), int) else None
-    if expected is not None and downloaded != expected:
-        return _fetch_soft_error(
-            (
-                f"tenant_artifact_fetch: incomplete download — {downloaded} of {expected} bytes. {stderr}"
-            ),
-            exec_res,
-        )
+    except SandboxS3MissingError:
+        return _denied()
+    except SandboxS3TransferError as exc:
+        return sandbox_download_error("tenant_artifact_fetch", exc, project_id=project_id)
 
     logger.info(
         "[TENANT_ARTIFACT] fetch artifact=%s tenant=%s path=%s bytes=%s",

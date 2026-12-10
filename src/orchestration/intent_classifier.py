@@ -6,11 +6,6 @@ from context import SharedContext
 
 logger = logging.getLogger(__name__)
 
-_INTENT_TO_WORKFLOW = {
-    "code_change": "default_build",
-    "deploy": "default_build",
-}
-
 # Intents are router-level concepts (what kind of action to take), not
 # workflow-level (which phase). Workflows can add new phases / gates without
 # adding new intents — feedback on a custom gate is still `intent=feedback`.
@@ -186,7 +181,7 @@ class IntentClassifier:
                 "agent": agent,
                 "target_phase": target_phase,
                 "summary": summary.strip(),
-                "workflow_id": (workflow_def or {}).get("_id") or _INTENT_TO_WORKFLOW.get(intent),
+                "workflow_id": (workflow_def or {}).get("_id"),
             }
         except Exception:
             return self._heuristic_fallback(message)
@@ -205,10 +200,10 @@ class IntentClassifier:
 
         for kw in code_keywords:
             if kw in msg_lower:
-                return {"intent": "code_change", "agent": "coding", "target_phase": None, "summary": summary, "workflow_id": "default_build"}
+                return {"intent": "code_change", "agent": "coding", "target_phase": None, "summary": summary, "workflow_id": None}
 
         if any(kw in msg_lower for kw in ["deploy", "publish", "release", "ship"]):
-            return {"intent": "deploy", "agent": None, "target_phase": None, "summary": summary, "workflow_id": "default_build"}
+            return {"intent": "deploy", "agent": None, "target_phase": None, "summary": summary, "workflow_id": None}
 
         if any(kw in msg_lower for kw in ["revert", "undo", "go back", "rollback"]):
             return {"intent": "revert", "agent": None, "target_phase": None, "summary": summary, "workflow_id": None}

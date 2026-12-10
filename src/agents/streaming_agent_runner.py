@@ -19,12 +19,19 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, List, Optiona
 
 from agents.tool_failure_budget import ToolFailureBudget
 from llm.errors import ContextOverflowError, is_transient_provider_error
+from agents.incomplete_reply import IncompleteReply, detect_incomplete_reply
+from agents.terminal_contract import (
+    generation_succeeded,
+    journal_status_for_tool_result,
+    sse_status_for_tool_result,
+)
 from agents.vision_tool_result import (
     format_tool_output as _format_tool_output_impl,
     journal_safe_tool_result as _journal_safe_tool_result_impl,
     scrub_for_capture,
     vision_followups_from_tool_result as _vision_followups_impl,
 )
+from telemetry.tool_call_logs import tool_call_log_scope
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +40,24 @@ ToolHandler = Callable[[Dict[str, Any]], Awaitable[Dict[str, Any]]]
 # AppFactory-316: provider/stream blip retries before first tool execution of the round.
 _ROUND_PROVIDER_RETRY_BACKOFF_S = (1.0, 5.0, 20.0)
 _MAX_ROUND_PROVIDER_RETRIES = len(_ROUND_PROVIDER_RETRY_BACKOFF_S)
+
+_MAX_INCOMPLETE_REPLY_RESENDS = 1
+
+
+def _describe_incomplete_reply(reply: IncompleteReply) -> str:
+    if reply.kind == "blank":
+        return (
+            f"Reply arrived empty although {reply.billed_tokens} output tokens "
+            "were billed"
+        )
+    return (
+        f"Reply arrived incomplete: {reply.billed_tokens} output tokens billed, "
+        f"but only {reply.received_chars} characters and no tool calls received"
+    )
+
+
+def _failed(error: Any) -> str:
+    return f"failed ({str(error) or type(error).__name__})"
 
 
 @dataclass
@@ -78,9 +103,19 @@ class _RunRoundMutable:
         self.text_content = ""
         self.has_tool_calls = False
         self.usage: Optional[Dict[str, Any]] = None
+        self.reasoning_signals: Optional[Dict[str, int]] = None
+        self.response_id: Optional[str] = None
         self.stop_reason: Optional[str] = None
         self.stream_error: Optional[str] = None
         self.stream_error_type: Optional[str] = None
+
+
+@dataclass
+class _FirstReply:
+    state: _RunRoundMutable
+    content: str
+    thinking_blocks: List[ThinkingBlock]
+    incomplete: IncompleteReply
 
 
 class StreamingAgentRunner:
@@ -121,6 +156,7 @@ class StreamingAgentRunner:
         # executes and a tool_result record after. No-op when None.
         message_store=None,
         workflow_node_id: Optional[str] = None,
+        mcp_server_for: Optional[Callable[[str], Awaitable[Optional[str]]]] = None,
         # Plugin hook dispatch (ADR-0004). None => every hook site is a
         # no-op branch and behavior is byte-identical to the pre-plugin
         # runner, including the ledger records.
@@ -146,6 +182,7 @@ class StreamingAgentRunner:
         self.event_emitter = event_emitter
         self.message_store = message_store
         self.workflow_node_id = workflow_node_id
+        self.mcp_server_for = mcp_server_for
         self.plugin_host = plugin_host
         self.tool_failure_budget = ToolFailureBudget(max_tool_failures)
         self._ledger_gap_warned = False
@@ -193,6 +230,18 @@ class StreamingAgentRunner:
         """True once any tool_call.done fired — side effects must not be re-asked."""
         return any(tc.status == "executing" for tc in st.pending_tool_calls.values())
 
+    @staticmethod
+    def _why_reply_unusable(st: _RunRoundMutable, *, last_round: bool) -> Optional[str]:
+        if st.has_tool_calls:
+            return "asked for tools with no tool round left" if last_round else None
+        if not generation_succeeded(
+            stop_reason=st.stop_reason, provider_error=st.stream_error
+        ):
+            return f"ended with stop_reason={st.stop_reason}"
+        if not st.text_content.strip():
+            return "came back empty"
+        return None
+
     async def _emit_round_provider_retry(
         self,
         *,
@@ -217,6 +266,81 @@ class StreamingAgentRunner:
             "backoff_seconds": backoff,
             "round": round_num + 1,
         })
+
+    async def _report_incomplete_reply(
+        self,
+        *,
+        round_num: int,
+        reply: IncompleteReply,
+        response_id: Optional[str],
+        resend_attempt: Optional[int] = None,
+        resend_failure: Optional[str] = None,
+    ) -> None:
+        consequence = ", so the result may be missing work"
+        if resend_attempt:
+            outcome = f"re-sending {resend_attempt}/{_MAX_INCOMPLETE_REPLY_RESENDS}"
+        elif resend_failure and reply.kind == "blank":
+            outcome = f"no reply arrived even after the re-send, which {resend_failure}"
+            consequence = ""
+        elif resend_failure:
+            outcome = f"the re-send {resend_failure}; this reply is kept"
+        else:
+            outcome = "again after one re-send; accepted as is"
+        logger.warning(
+            "[STREAMING] Round %d incomplete reply agent=%s project_id=%s run_id=%s "
+            "kind=%s billed_tokens=%d received_chars=%d response_id=%s — %s",
+            round_num + 1,
+            self.agent_id,
+            self.project_id,
+            self.run_id,
+            reply.kind,
+            reply.billed_tokens,
+            reply.received_chars,
+            response_id,
+            outcome,
+        )
+        details = {
+            "kind": reply.kind,
+            "billed_output_tokens": reply.billed_tokens,
+            "received_chars": reply.received_chars,
+            "round": round_num + 1,
+        }
+        if resend_attempt:
+            await self._emit_event({
+                "type": "round.retry",
+                "reason": "incomplete_reply",
+                "attempt": resend_attempt,
+                "max_attempts": _MAX_INCOMPLETE_REPLY_RESENDS,
+                "backoff_seconds": 0,
+                **details,
+                "error": (
+                    f"{_describe_incomplete_reply(reply)} — asking the model again"
+                ),
+            })
+            return
+        await self._emit_event({
+            "type": "reply.incomplete",
+            **details,
+            "error": f"{_describe_incomplete_reply(reply)} — {outcome}{consequence}",
+        })
+
+    async def _keep_first_reply(
+        self,
+        first: _FirstReply,
+        result: StreamingRunnerResult,
+        *,
+        round_num: int,
+        resend_failure: str,
+    ) -> _RunRoundMutable:
+        result.content = first.content
+        result.thinking_blocks[:] = first.thinking_blocks
+        await self._report_incomplete_reply(
+            round_num=round_num,
+            reply=first.incomplete,
+            response_id=first.state.response_id,
+            resend_failure=resend_failure,
+        )
+        return first.state
 
     async def _await_with_cancellation(self, coro, location: str):
         from orchestration.workflow_task_lifecycle import cancel_and_await
@@ -321,6 +445,7 @@ class StreamingAgentRunner:
         thinking_done_full: Optional[str] = None
         text_done_full: Optional[str] = None
         response_id: Optional[str] = None
+        cache: Optional[Dict[str, Any]] = None
 
         for ev in events:
             t = ev.get("type", "")
@@ -357,6 +482,7 @@ class StreamingAgentRunner:
                 if ev.get("stop_reason"):
                     stop_reason = ev["stop_reason"]
                 response_id = ev.get("response_id") or response_id
+                cache = ev.get("cache") or cache
             elif t == "error":
                 error = error or ev.get("error", "Unknown error")
 
@@ -368,6 +494,7 @@ class StreamingAgentRunner:
             "usage": usage,
             "error": error,
             "response_id": response_id,
+            "cache": cache,
         }
 
     async def _finalize_capture(
@@ -453,9 +580,9 @@ class StreamingAgentRunner:
         if not self.message_store:
             return False
         if not (self.project_id and self.run_id):
-            # Records without run_id surface in EVERY run's view (the
-            # project-lineage $or in MessageStore.get_messages) — better no
-            # ledger for this run than a polluted one for all of them.
+            # The store would file these records under the project's run, which
+            # need not be this runner's, and restart recovery replays that run's
+            # journal: no ledger is safer than a misfiled one.
             if not self._ledger_gap_warned:
                 self._ledger_gap_warned = True
                 logger.warning(
@@ -492,8 +619,9 @@ class StreamingAgentRunner:
                 name,
             )
             ledger = False
+        call_record = None
         if ledger:
-            await self.message_store.append_tool_call(
+            call_record = await self.message_store.append_tool_call(
                 self.project_id,
                 tool_call_id=call_id,
                 name=name,
@@ -502,50 +630,40 @@ class StreamingAgentRunner:
                 agent_id=self.agent_id,
                 task_id=self.task_id,
                 workflow_node_id=self.workflow_node_id,
+                mcp_server=await self.mcp_server_for(name) if self.mcp_server_for else None,
             )
-        result = await self._execute_tool_inner(name, arguments, call_id)
-        if self.plugin_host is not None:
-            # BEFORE the journal append on purpose: the journal must record
-            # what the dialog will contain, or restart rehydration would
-            # reinject the untransformed payload (ADR-0004).
-            result = await self.plugin_host.dispatch_tool_result(
-                name=name, arguments=arguments, call_id=call_id, result=result
-            )
-        if ledger:
-            status = (
-                "error"
-                if isinstance(result, dict) and result.get("status") == "error"
-                else "ok"
-            )
-            await self.message_store.append_tool_result(
-                self.project_id,
-                tool_call_id=call_id,
-                name=name,
-                result=self._journal_safe_tool_result(result),
-                status=status,
-                run_id=self.run_id,
-                agent_id=self.agent_id,
-                task_id=self.task_id,
-            )
+        try:
+            with tool_call_log_scope(call_record.get("id") if call_record else None):
+                result = await self._execute_tool_inner(name, arguments, call_id)
+            if self.plugin_host is not None:
+                # BEFORE the journal append on purpose: the journal must record
+                # what the dialog will contain, or restart rehydration would
+                # reinject the untransformed payload (ADR-0004).
+                result = await self.plugin_host.dispatch_tool_result(
+                    name=name, arguments=arguments, call_id=call_id, result=result
+                )
+            if ledger:
+                await self.message_store.append_tool_result(
+                    self.project_id,
+                    tool_call_id=call_id,
+                    name=name,
+                    result=self._journal_safe_tool_result(result),
+                    status=journal_status_for_tool_result(result),
+                    run_id=self.run_id,
+                    agent_id=self.agent_id,
+                    task_id=self.task_id,
+                )
+            if isinstance(result, dict):
+                from orchestration.workflow_task_lifecycle import raise_if_session_unavailable
+
+                raise_if_session_unavailable(result, name, call_id or "")
+            self.tool_failure_budget.record(name, result)
+            return result
+        finally:
             if name == "ask_human":
-                # The answer is journaled now — the pair is closed, so any further
-                # answer 409s on the journal itself. Release the in-process live
-                # claim (F3) so a later question reusing this call id (providers
-                # recycle ids, ADR-0008) isn't falsely blocked on the restart path.
                 from tools.ask_human import clear_live_answer_claim
 
                 clear_live_answer_claim(self.project_id, call_id)
-        if isinstance(result, dict):
-            from orchestration.workflow_task_lifecycle import (
-                raise_if_session_unavailable,
-                raise_if_tool_outcome_unknown,
-            )
-
-            raise_if_session_unavailable(result, name, call_id or "")
-            if result.get("outcome_unknown"):
-                raise_if_tool_outcome_unknown(result, name, call_id or "")
-        self.tool_failure_budget.record(name, result)
-        return result
 
     async def _execute_tool_inner(
         self, name: str, arguments: str, call_id: Optional[str] = None
@@ -581,7 +699,7 @@ class StreamingAgentRunner:
                     "status": "error",
                     "error": (
                         f"{name} did not complete: an underlying connection was torn down. "
-                        "Outcome is unknown — do not retry the same side-effecting call."
+                        "Outcome is unknown."
                     ),
                     "outcome_unknown": True,
                 }
@@ -605,7 +723,7 @@ class StreamingAgentRunner:
                 "status": "error",
                 "error": (
                     f"{name} did not complete: an underlying connection was torn down. "
-                    "Outcome is unknown — do not retry the same side-effecting call."
+                    "Outcome is unknown."
                 ),
                 "outcome_unknown": True,
             }
@@ -724,6 +842,9 @@ class StreamingAgentRunner:
         elif event_type == "response.done":
             usage = event.get("usage")
             st.usage = usage or st.usage
+            signals = event.get("reasoning_signals")
+            st.reasoning_signals = signals or st.reasoning_signals
+            st.response_id = event.get("response_id") or st.response_id
             st.stop_reason = event.get("stop_reason") or st.stop_reason
             if usage:
                 await self._emit_event({
@@ -775,6 +896,11 @@ class StreamingAgentRunner:
 
             overflow_retried = False
             provider_retries = 0
+            incomplete_resends = 0
+            # The incomplete-reply check guesses from the token bill alone, so when
+            # its re-send yields no usable reply the round keeps the reply it
+            # flagged: a wrong guess may cost requests but never fails the run.
+            first_reply: Optional[_FirstReply] = None
             while True:
                 content_snap = result.content
                 thinking_snap = len(result.thinking_blocks)
@@ -823,13 +949,20 @@ class StreamingAgentRunner:
                             await self._dispatch_run_stream_event(event, round_num, st, result)
                 except ContextOverflowError as exc:
                     capture_error = str(exc)
-                    if self.plugin_host is None or overflow_retried:
-                        raise
-                    overflow_recovery = await self.plugin_host.dispatch_overflow(
-                        error=exc, input_items=current_input, turn=round_num
-                    )
+                    if self.plugin_host is not None and not overflow_retried:
+                        overflow_recovery = await self.plugin_host.dispatch_overflow(
+                            error=exc, input_items=current_input, turn=round_num
+                        )
                     if overflow_recovery is None:
-                        raise
+                        if first_reply is None:
+                            raise
+                        st = await self._keep_first_reply(
+                            first_reply,
+                            result,
+                            round_num=round_num,
+                            resend_failure=_failed(exc),
+                        )
+                        break
                 except Exception as exc:
                     capture_error = str(exc)
                     can_retry = (
@@ -850,6 +983,14 @@ class StreamingAgentRunner:
                         )
                         await self._cancelable_sleep(backoff)
                         continue
+                    if first_reply is not None and not self._is_cancelled():
+                        st = await self._keep_first_reply(
+                            first_reply,
+                            result,
+                            round_num=round_num,
+                            resend_failure=_failed(exc),
+                        )
+                        break
                     if (
                         is_transient_provider_error(exc)
                         and not self._round_has_finalized_tools(st)
@@ -867,8 +1008,8 @@ class StreamingAgentRunner:
 
                 if overflow_recovery is not None:
                     # One recovery resend per Turn: a second overflow on the
-                    # recovered input means the transformation didn't help —
-                    # propagate instead of looping.
+                    # recovered input means the transformation didn't help, so
+                    # it is treated as unrecovered instead of looping.
                     overflow_retried = True
                     current_input = overflow_recovery
                     continue
@@ -893,11 +1034,63 @@ class StreamingAgentRunner:
                         )
                         await self._cancelable_sleep(backoff)
                         continue
+                    if first_reply is not None:
+                        st = await self._keep_first_reply(
+                            first_reply,
+                            result,
+                            round_num=round_num,
+                            resend_failure=_failed(st.stream_error),
+                        )
+                        break
                     result.content = content_snap
                     del result.thinking_blocks[thinking_snap:]
                     result.error = st.stream_error
                     result.stop_reason = "error"
                     return result
+
+                if first_reply is not None:
+                    unusable = self._why_reply_unusable(
+                        st, last_round=round_num + 1 == self.max_tool_rounds
+                    )
+                    if unusable:
+                        st = await self._keep_first_reply(
+                            first_reply,
+                            result,
+                            round_num=round_num,
+                            resend_failure=unusable,
+                        )
+                        break
+
+                incomplete = detect_incomplete_reply(
+                    text=st.text_content,
+                    has_tool_calls=st.has_tool_calls,
+                    stop_reason=st.stop_reason,
+                    usage=st.usage,
+                    reasoning=st.reasoning_signals,
+                )
+                if incomplete is not None:
+                    resend = incomplete_resends < _MAX_INCOMPLETE_REPLY_RESENDS
+                    if resend:
+                        incomplete_resends += 1
+                        if first_reply is None:
+                            first_reply = _FirstReply(
+                                state=st,
+                                # Not result.content: a blank reply sends no text.done,
+                                # so that still holds an earlier round's text.
+                                content=st.text_content,
+                                thinking_blocks=list(result.thinking_blocks),
+                                incomplete=incomplete,
+                            )
+                        result.content = content_snap
+                        del result.thinking_blocks[thinking_snap:]
+                    await self._report_incomplete_reply(
+                        round_num=round_num,
+                        reply=incomplete,
+                        response_id=st.response_id,
+                        resend_attempt=incomplete_resends if resend else None,
+                    )
+                    if resend:
+                        continue
 
                 break
 
@@ -949,11 +1142,7 @@ class StreamingAgentRunner:
                     self._execute_tool(tc.name, tc.arguments, call_id),
                     f"tool:{tc.name}",
                 )
-                tc.status = (
-                    "error"
-                    if isinstance(tc.result, dict) and tc.result.get("status") == "error"
-                    else "completed"
-                )
+                tc.status = sse_status_for_tool_result(tc.result)
                 result.tool_calls.append(tc)
                 
                 await self._emit_event({
@@ -1169,12 +1358,14 @@ class StreamingAgentRunner:
                     self._execute_tool(tc.name, tc.arguments, call_id),
                     f"tool:{tc.name}",
                 )
-                
+                sse_status = sse_status_for_tool_result(result)
+
                 yield {
                     "type": "tool_call.result",
                     "call_id": call_id,
                     "name": tc.name,
                     "result": self._journal_safe_tool_result(result),
+                    "status": sse_status,
                     "round": round_num + 1,
                 }
                 

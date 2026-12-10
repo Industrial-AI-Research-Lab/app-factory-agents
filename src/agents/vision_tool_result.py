@@ -16,6 +16,12 @@ _VISION_FOLLOW = "image bytes follow in the next user message"
 _VISION_OMITTED = (
     "vision omitted from journal/capture; call attachment_view again to re-load the image"
 )
+# The platform never repeats such a call itself, so the model is the only one
+# who can avoid doing a write twice (ADR-0024).
+OUTCOME_UNKNOWN_NEXT_STEP = (
+    "This call may have taken effect. Check the current state before repeating it; "
+    "if you cannot check it, do not repeat the call and say so in your answer."
+)
 
 
 def journal_safe_tool_result(result: Any) -> Any:
@@ -44,16 +50,23 @@ def has_live_vision_bytes(result: Any) -> bool:
 
 
 def format_tool_output(result: Any) -> str:
-    """Tool JSON for the LLM — never include raw image_data_url bytes."""
+    """Tool JSON for the LLM — never raw image_data_url bytes, nor the
+    archive_ref_id the UI downloads a sandbox file's copy by."""
     if not isinstance(result, dict):
         return str(result)
     url = result.get("image_data_url")
-    payload = {k: v for k, v in result.items() if k not in {"status", "tool_id", "image_data_url"}}
+    payload = {
+        k: v
+        for k, v in result.items()
+        if k not in {"status", "tool_id", "image_data_url", "archive_ref_id"}
+    }
     if isinstance(url, str) and url.startswith("data:image/"):
         payload["vision"] = _VISION_FOLLOW
     elif url:
         # Journal scrubbed value or any non-data placeholder — do not promise bytes.
         payload["vision"] = _VISION_OMITTED
+    if result.get("outcome_unknown"):
+        payload["next_step"] = OUTCOME_UNKNOWN_NEXT_STEP
     return (
         json.dumps(payload, ensure_ascii=False, default=str)
         if payload

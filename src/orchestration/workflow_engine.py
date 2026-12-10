@@ -25,6 +25,7 @@ from __future__ import annotations
 from copy import deepcopy
 import asyncio
 import json
+import inspect
 import logging
 import time
 import uuid
@@ -32,17 +33,16 @@ from collections import deque
 from datetime import datetime
 from typing import Any, AsyncIterator, Collection, Dict, List, Optional
 
-from context.shared_context import FULL_CONTEXT_READS_TOKEN, WORKFLOW_DEFAULT_READS_TOKEN
+from context.shared_context import FULL_CONTEXT_READS_TOKEN, WRITABLE_CONTEXT_KEYS, WORKFLOW_DEFAULT_READS_TOKEN
 from schemas.configuration_schemas import normalize_workflow_execution_mode
 from integrations import A2AClientFactory
 from integrations.a2a_artifacts import (
     a2a_artifact_paths,
     a2a_artifact_scope,
-    a2a_artifact_to_files,
     a2a_response_text,
-    dedupe_a2a_path,
     merge_a2a_artifact_update,
 )
+from integrations.a2a_outputs import save_a2a_outputs
 from integrations.a2a_params import A2AParamExtractionError, extract_extension_dataparts
 from integrations.a2a_contracts import A2AContractError, validate_agent_card
 from integrations.a2a_output_modes import A2AOutputModeError
@@ -56,21 +56,28 @@ from orchestration.agent_result_review import (
     decision_from_approval,
 )
 from orchestration.cancellation import is_genuinely_cancelled
-from orchestration.failure_messages import build_failure_chat_message
+from orchestration.workflow_approval import has_reviewed_work, publish_workflow_approval
 from orchestration.phase_runner import _resolve_direct_agent
+from orchestration.failure_messages import build_failure_chat_message
 from orchestration.report_publish_node import run_report_publish_node
 from orchestration.map_node import MapNodeRunner, failure_for_log
 from orchestration.map_node_contract import map_node_errors
-from orchestration.map_node_progress import MapProgress
 from orchestration.tool_node import ToolNodeRunner
 from orchestration.tool_node_contract import binding_errors, tool_node_errors
 from orchestration.validator_bindings import (
     bound_field_rejection,
-    node_bound_outputs,
     validator_bound_outputs,
 )
 from orchestration.validators import ValidatorRunner
-from orchestration.workflow_approval import publish_workflow_approval
+from orchestration.workflow_refine import (
+    MISSING,
+    declared_writes,
+    forget_map_progress,
+    refine_state_from_approval,
+    rerun_refine_path,
+    restore_refine_state,
+)
+from orchestration.sandbox_lifecycle import project_sandbox_work
 from orchestration.workflow_next_step import (
     approval_next_steps,
     find_conditioned_edge,
@@ -78,9 +85,18 @@ from orchestration.workflow_next_step import (
     next_workflow_step,
     node_label,
 )
+from orchestration.terminal_attempt import (
+    TerminalAttemptRef,
+    bind_attempt,
+    current_attempt,
+    reset_attempt,
+    task_attempt,
+)
 from storage.checkpoint_store import CheckpointConflict
+from storage.terminal_transition import TerminalTransitionConflict
 from telemetry.run_context import current_run_traceparent
 from telemetry.run_scope import run_trace_scope
+from utils.phase_output_contract import PhaseOutputSchemaError, validate_phase_output_schema
 
 logger = logging.getLogger(__name__)
 _MISSING = object()
@@ -214,15 +230,39 @@ class WorkflowEngine:
         initial_result: Optional[dict] = None,
     ) -> dict:
         project = self.orch.active_projects.get(project_id) or {}
-        async with run_trace_scope(
-            self.orch.storage, self.tracer, project_id, project.get("run_id")
-        ):
-            with self.tracer.start_span(
-                "workflow.execute", {"project.id": project_id}
-            ):
-                return await self._execute(
-                    project_id, workflow_def, start_node_id, initial_result
+        run_id = project.get("run_id")
+        ensure_attempt = getattr(self.orch.storage, "ensure_terminal_attempt", None)
+        attempt_token = None
+        attempt_id = None
+        if inspect.iscoroutinefunction(ensure_attempt):
+            if not run_id:
+                raise ValueError(f"Project {project_id} has no active run")
+            attempt_id = await ensure_attempt(project_id, run_id)
+            ref = TerminalAttemptRef(project_id, run_id, attempt_id)
+            task = asyncio.current_task()
+            bound = task_attempt(task) if task is not None else None
+            if bound is not None and bound != ref:
+                raise TerminalTransitionConflict("Workflow attempt has been superseded")
+            attempt_token = bind_attempt(ref)
+        try:
+            acquire_slot = getattr(self.orch.storage, "acquire_project_slot", None)
+            if inspect.iscoroutinefunction(acquire_slot):
+                await acquire_slot(
+                    project_id, run_id, attempt_id,
+                    tenant_id=project.get("tenant_id"),
                 )
+            async with project_sandbox_work(self.orch, project_id), run_trace_scope(
+                self.orch.storage, self.tracer, project_id, run_id
+            ):
+                with self.tracer.start_span(
+                    "workflow.execute", {"project.id": project_id}
+                ):
+                    return await self._execute(
+                        project_id, workflow_def, start_node_id, initial_result
+                    )
+        finally:
+            if attempt_token is not None:
+                reset_attempt(attempt_token)
 
     async def _execute(
         self,
@@ -265,21 +305,24 @@ class WorkflowEngine:
             raise ValueError(f"Unknown workflow node id: {current_id}")
         last_result: Optional[dict] = initial_result
         current_phase_label: Optional[str] = None
+        phase_start_node_id: Optional[str] = None
         reject_feedback: Optional[str] = None
         # Tracks whether reject_feedback came from a human gate (vs a validator):
         # the human-recovery block below must not fire for machine rejects — a
         # validator will just re-reject the unrevised result.
         reject_feedback_from_gate = False
-        # Per-validator reject→retry counter (AppFactory-77 F3): keyed by validator node id,
-        # persists for the whole run (no reset on a later approve) so the cap is a hard
-        # per-validator LLM-spend ceiling, not a per-streak one.
-        validator_reject_counts: dict[str, int] = {}
+        format_only_retry = False
+        # Rejections per validator or map node for the whole run (no reset on a
+        # later approve), so the cap is a hard per-node spend ceiling.
+        reject_counts: dict[str, int] = {}
         iterations = 0
         # Resolved once per execute() call (not per iteration): a workflow-def
         # edit mid-run shouldn't retroactively change the budget for a run
         # already in flight.
         max_iterations = self._resolve_max_iterations(workflow_def)
         run_deadline = self._resolve_run_deadline(workflow_def)  # monotonic seconds, or None (guard off)
+
+        run_id = (self.orch.active_projects.get(project_id) or {}).get("run_id")
 
         logger.info("[ENGINE] Starting workflow '%s' for project %s",
                      workflow_def.get("_id", "?"), project_id)
@@ -288,6 +331,7 @@ class WorkflowEngine:
             iterations += 1
             node = nodes_map[current_id]
             node_type = node["type"]
+            await self._record_step("set_current_step", run_id, current_id)
 
             if run_deadline is not None and time.monotonic() >= run_deadline:
                 # Loop-top check: node types with no wrapped await below (start,
@@ -302,20 +346,36 @@ class WorkflowEngine:
             # ── end ──
             if node_type == "end":
                 if current_phase_label:
-                    await self._emit_phase_event(current_phase_label, project_id, "completed")
+                    await self._emit_phase_event(
+                        current_phase_label,
+                        project_id,
+                        "completed",
+                        node_id=phase_start_node_id,
+                    )
                     await self._create_snapshot(project_id, current_phase_label)
-                await self._finalize_workflow(project_id, last_result)
+                await self._finalize_workflow(project_id)
                 logger.info("[ENGINE] Reached end node for project %s", project_id)
                 break
 
             # ── phase group transitions (auto emit started/completed) ──
-            new_label = node.get("phase_label")
+            new_label = _get_phase_label(node)
             if new_label and new_label != current_phase_label:
                 if current_phase_label:
-                    await self._emit_phase_event(current_phase_label, project_id, "completed")
+                    await self._emit_phase_event(
+                        current_phase_label,
+                        project_id,
+                        "completed",
+                        node_id=phase_start_node_id,
+                    )
                     await self._create_snapshot(project_id, current_phase_label)
                 current_phase_label = new_label
-                await self._emit_phase_event(current_phase_label, project_id, "started")
+                phase_start_node_id = current_id
+                await self._emit_phase_event(
+                    current_phase_label,
+                    project_id,
+                    "started",
+                    node_id=phase_start_node_id,
+                )
 
             # ── run the node (work, not routing) ──
             # Capture before consume: a phase reached via a gate's rejected edge
@@ -335,6 +395,7 @@ class WorkflowEngine:
                     node_result = await self._execute_node(
                         node, project_id, workflow_def, prev_result=last_result,
                         reject_feedback=reject_feedback,
+                        format_only=format_only_retry,
                     )
                 else:
                     # wait_for is the actual guarantee: the loop-top check alone
@@ -345,6 +406,7 @@ class WorkflowEngine:
                             self._execute_node(
                                 node, project_id, workflow_def, prev_result=last_result,
                                 reject_feedback=reject_feedback,
+                                format_only=format_only_retry,
                             ),
                             timeout=remaining,
                         )
@@ -352,6 +414,7 @@ class WorkflowEngine:
                         return await self._fail_on_run_timeout(project_id, workflow_def, current_id)
                 reject_feedback = None  # consume-once: only the rejected edge's target sees it
                 reject_feedback_from_gate = False
+                format_only_retry = False
             else:
                 node_result = None
 
@@ -407,9 +470,28 @@ class WorkflowEngine:
                     return node_result
 
                 if gate_result == "approved" and "output" in (node_result or {}):
-                    last_result = {**node_result, "status": TaskStatus.COMPLETED}
+                    last_result = {
+                        **node_result,
+                        "status": TaskStatus.COMPLETED,
+                        ResultSchema.DOMAIN_OUTPUT: deepcopy(node_result["output"]),
+                    }
+
+                next_id = self._find_edge(current_id, gate_result, edges)
+                if next_id is None:
+                    next_id = self._find_default_edge(current_id, edges)
 
                 if gate_result == "rejected":
+                    reviewed_work = node_result.pop("has_work_result", False)
+                    if (
+                        last_result is None
+                        and not reviewed_work
+                        and nodes_map.get(next_id, {}).get("type") == "end"
+                    ):
+                        logger.info(
+                            "[ENGINE] project_id=%s gate=%s — rejection reached End without a work result",
+                            project_id, current_id,
+                        )
+                        return node_result
                     review_decision = (node_result or {}).get("decision")
                     reject_feedback = self._build_reject_feedback(
                         node,
@@ -419,10 +501,6 @@ class WorkflowEngine:
                     reject_feedback_from_gate = True
                     if review_decision == AgentResultDecision.REJECT.value:
                         last_result = None
-
-                next_id = self._find_edge(current_id, gate_result, edges)
-                if next_id is None:
-                    next_id = self._find_default_edge(current_id, edges)
 
             elif node_type == "execution":
                 last_result = node_result
@@ -469,6 +547,9 @@ class WorkflowEngine:
                     return last_result
                 if self._is_failure(last_result):
                     retry_id = self._find_edge(current_id, "rejected", edges)
+                    if retry_id and self._reject_budget_spent(node, reject_counts):
+                        last_result = self._map_retry_limit_failure(node, last_result)
+                        retry_id = None
                     if retry_id:
                         current_id = retry_id
                         continue
@@ -571,31 +652,51 @@ class WorkflowEngine:
                         }
                         await self._handle_workflow_failure(project_id, last_result)
                         return last_result
-                    # Per-validator retry cap (AppFactory-77 F3, ADR-0011): a validator
-                    # stuck rejecting must fail loudly at its own configured budget
-                    # rather than burning LLM calls up to the global max_iterations.
-                    # cap=N allows N rejections that retry; the (N+1)th fails the run.
-                    cap = self._resolve_validator_retry_cap(node)
-                    if cap is not None:
-                        count = validator_reject_counts.get(current_id, 0) + 1
-                        validator_reject_counts[current_id] = count
-                        if count > cap:
-                            last_result = {
-                                "status": "failed",
-                                "reason": "validator_retry_limit_exhausted",
-                                "error": (
-                                    f"Validator '{node['id']}' still rejecting after "
-                                    f"{cap} retr{'y' if cap == 1 else 'ies'}: "
-                                    + ((node_result or {}).get("feedback") or "")
-                                ).strip(),
-                                "node_id": node["id"],
-                                "validator_errors": (node_result or {}).get("error_details"),
-                            }
-                            await self._handle_workflow_failure(project_id, last_result)
-                            return last_result
+                    if self._reject_budget_spent(node, reject_counts):
+                        last_result = {
+                            "status": "failed",
+                            "reason": "validator_retry_limit_exhausted",
+                            "error": (
+                                f"Validator '{node['id']}' still rejecting after "
+                                f"{self._retries_phrase(node)}: "
+                                + ((node_result or {}).get("feedback") or "")
+                            ).strip(),
+                            "node_id": node["id"],
+                            "validator_errors": (node_result or {}).get("error_details"),
+                        }
+                        await self._handle_workflow_failure(project_id, last_result)
+                        return last_result
                     # Same consume-once channel the gates use: the phase reached
                     # via the rejected edge reads this feedback and revises.
                     reject_feedback = (node_result or {}).get("feedback") or ""
+                    error_details = (node_result or {}).get("error_details") or []
+                    format_only_retry = bool(error_details) and all(
+                        isinstance(detail, dict)
+                        and detail.get("kind") == "phase_output_schema"
+                        and detail.get("source_phase_id") == next_id
+                        for detail in error_details
+                    )
+                    if format_only_retry:
+                        retry_writes = declared_writes(nodes_map[next_id])
+                        if len(retry_writes) == 1:
+                            values = await self._read_context_values(project_id, retry_writes)
+                            previous_output = values[retry_writes[0]]
+                            if previous_output is not MISSING and previous_output is not None:
+                                last_result = {
+                                    **(last_result or {}),
+                                    ResultSchema.OUTPUT: previous_output,
+                                    ResultSchema.DOMAIN_OUTPUT: previous_output,
+                                }
+                            else:
+                                format_only_retry = False
+                        else:
+                            format_only_retry = False
+                        if not format_only_retry:
+                            logger.warning(
+                                "[ENGINE] project_id=%s validator=%s retry_phase=%s — "
+                                "format-only retry has no saved phase output; tools remain available",
+                                project_id, node["id"], next_id,
+                            )
                 else:
                     next_id = self._find_edge(current_id, "approved", edges)
                     if next_id is None:
@@ -632,56 +733,68 @@ class WorkflowEngine:
         prev_result: Optional[dict],
         default_reads: Optional[List[str]] = None,
         reject_feedback: Optional[str] = None,
+        format_only: bool = False,
         execution_mode: str = "dynamic",
     ) -> Optional[dict]:
         """Run a phase and enforce declared writes before the workflow can advance.
 
-        `reject_feedback` (a human gate-rejection reason) seeds the first
-        attempt's retry feedback; writes-contract retries then build their
-        own feedback for subsequent attempts.
+        `reject_feedback` (a human gate-rejection reason) is preserved across
+        writes-contract retries so every attempt retains the requested revision.
         """
-        writes = self._get_declared_writes(node)
-        if not writes:
-            result = await self._run_phase_attempt(
-                node,
-                project_id,
-                prev_result,
-                default_reads=default_reads,
-                retry_feedback=reject_feedback,
-                execution_mode=execution_mode,
-            )
-            # No writes-contract to enforce: the phase is done once the attempt
-            # returns without failing. A gated phase suppresses its assistant
-            # final, so record the durable completion marker here — the agent no
-            # longer marks at turn-end (see _mark_gated_phase_completed / F2).
-            if not self._is_failure(result):
-                await self._mark_gated_phase_completed(node, project_id)
-            return result
-
-        baseline = await self._capture_writes_baseline(project_id, writes)
+        writes = declared_writes(node)
+        has_output_schema = node.get(TaskSchema.OUTPUT_SCHEMA) is not None
+        baseline = await self._capture_writes_baseline(project_id, writes) if writes else None
         # On a resumed attempt the baseline is re-read AFTER the pre-crash
         # context_writes already landed, so an untouched key reads as
         # "unchanged" and false-fails the contract. The journal is the durable
         # proof the resumed attempt wrote it: those keys count as satisfied.
-        resume_written = await self._resumed_attempt_written_keys(
-            project_id, node["id"], writes
+        resume_written = (
+            await self._resumed_attempt_written_keys(project_id, node["id"], writes)
+            if writes else set()
         )
-        max_attempts = self._get_max_phase_attempts(node)
+        max_attempts = self._get_max_phase_attempts(node) if (writes or has_output_schema) else 1
         retry_feedback = reject_feedback
         last_result: Optional[dict] = None
+        attempt_input = prev_result
 
         for attempt in range(1, max_attempts + 1):
             last_result = await self._run_phase_attempt(
                 node,
                 project_id,
-                prev_result,
+                attempt_input,
                 default_reads=default_reads,
                 retry_feedback=retry_feedback,
-                contract_attempt=attempt,
+                contract_attempt=attempt if writes else None,
+                format_only=format_only,
                 execution_mode=execution_mode,
             )
 
             if self._is_failure(last_result):
+                if self._is_output_schema_violation(last_result):
+                    format_retry_feedback = self._build_output_schema_retry_feedback(last_result)
+                elif (
+                    has_output_schema
+                    and self._is_recoverable_phase_output_finalization_failure(last_result)
+                ):
+                    format_retry_feedback = self._build_phase_output_finalization_retry_feedback()
+                else:
+                    format_retry_feedback = None
+                if format_retry_feedback and attempt < max_attempts:
+                    retry_feedback = format_retry_feedback
+                    attempt_input = last_result
+                    format_only = True
+                    logger.warning(
+                        "[PHASE] project_id=%s node_id=%s attempt=%s/%s mode=format_only",
+                        project_id,
+                        node["id"],
+                        attempt,
+                        max_attempts,
+                    )
+                    continue
+                return last_result
+
+            if not writes:
+                await self._mark_gated_phase_completed(node, project_id)
                 return last_result
 
             contract = await self._evaluate_writes_contract(
@@ -709,8 +822,12 @@ class WorkflowEngine:
                 contract=contract,
                 attempt=attempt,
                 max_attempts=max_attempts,
+                reject_feedback=reject_feedback,
             )
             if attempt < max_attempts:
+                if format_only:
+                    attempt_input = last_result
+                format_only = False
                 logger.warning(
                     "[ENGINE] project_id=%s node_id=%s attempt=%s/%s missing=%s unchanged=%s - retrying phase",
                     project_id,
@@ -801,6 +918,7 @@ class WorkflowEngine:
         default_reads: Optional[List[str]] = None,
         retry_feedback: Optional[str] = None,
         contract_attempt: Optional[int] = None,
+        format_only: bool = False,
         execution_mode: str = "dynamic",
     ) -> Optional[dict]:
         """Run a phase via PhaseRunner — auction or direct, based on node config."""
@@ -832,8 +950,8 @@ class WorkflowEngine:
             default_reads=default_reads,
             execution_mode=execution_mode,
         )
-        phase_metadata["context"] = {
-            **(phase_metadata.get("context") or {}),
+        phase_metadata[TaskSchema.CONTEXT] = {
+            **(phase_metadata.get(TaskSchema.CONTEXT) or {}),
             "project_id": project_id,
             "run_id": project.get("run_id"),
         }
@@ -841,6 +959,23 @@ class WorkflowEngine:
             phase_metadata["contract_attempt"] = contract_attempt
         if retry_feedback:
             phase_metadata[TaskSchema.RETRY_FEEDBACK] = retry_feedback
+        if format_only:
+            phase_metadata[TaskSchema.FORMAT_ONLY] = True
+        if prev_result is not None:
+            previous_output = ResultSchema.get_retry_output(prev_result)
+            existing_context = (
+                phase_metadata.get(TaskSchema.CONTEXT)
+                if isinstance(phase_metadata.get(TaskSchema.CONTEXT), dict)
+                else {}
+            )
+            phase_metadata[TaskSchema.CONTEXT] = {
+                **existing_context,
+                "previous_output": (
+                    previous_output
+                    if previous_output is not None or ResultSchema.DOMAIN_OUTPUT in prev_result
+                    else {}
+                ),
+            }
 
         logger.info("[ENGINE] Running phase '%s' (task_type=%s, selection=%s) for %s",
                      node["id"], task_type, agent_selection, project_id)
@@ -863,11 +998,6 @@ class WorkflowEngine:
                 description=description,
                 **phase_metadata,
             )
-            # Pass previous phase output as context for the agent
-            if prev_result is not None:
-                prev_output = ResultSchema.get_output(prev_result) if hasattr(ResultSchema, 'get_output') else prev_result
-                existing_context = task.get("context") if isinstance(task.get("context"), dict) else {}
-                task["context"] = {**existing_context, "previous_output": prev_output or {}}
             delegation_reviewers = await self._build_delegation_reviewers(
                 node, project_id, project, execution_mode=execution_mode,
             )
@@ -999,22 +1129,6 @@ class WorkflowEngine:
         return "\n".join(lines)
 
     @staticmethod
-    def _get_declared_writes(node: dict) -> List[str]:
-        """Return normalized writes declared on a workflow phase node."""
-        writes = node.get("writes")
-        if writes is None or not isinstance(writes, list):
-            return []
-        normalized = []
-        for key in writes or []:
-            if not isinstance(key, str):
-                return []
-            key = key.strip()
-            if not key:
-                return []
-            normalized.append(key)
-        return normalized
-
-    @staticmethod
     def _get_max_phase_attempts(node: dict) -> int:
         """Return total phase attempts for writes enforcement, never below one."""
         # MVP semantics: max_retries stores total attempts, not retries after the first run.
@@ -1108,13 +1222,13 @@ class WorkflowEngine:
         changed = []
 
         for key in writes:
-            current_value = current.get(key, _MISSING)
-            baseline_value = baseline.get(key, _MISSING)
-            if key in satisfied_keys and current_value is not _MISSING:
+            current_value = current.get(key, MISSING)
+            baseline_value = baseline.get(key, MISSING)
+            if key in satisfied_keys and current_value is not MISSING:
                 changed.append(key)
-            elif current_value is _MISSING:
+            elif current_value is MISSING:
                 missing.append(key)
-            elif baseline_value is not _MISSING and current_value == baseline_value:
+            elif baseline_value is not MISSING and current_value == baseline_value:
                 unchanged.append(key)
             else:
                 changed.append(key)
@@ -1136,19 +1250,19 @@ class WorkflowEngine:
 
         for key in keys:
             if callable(reader):
-                value = await reader(key, default=_MISSING)
+                value = await reader(key, default=MISSING)
             elif callable(fallback_reader):
-                value = fallback_reader(key, default=_MISSING)
+                value = fallback_reader(key, default=MISSING)
             elif callable(full_context_reader):
-                value = full_context_reader().get(key, _MISSING)
+                value = full_context_reader().get(key, MISSING)
             else:
                 logger.warning(
                     "[ENGINE] project_id=%s key=%s - shared_context has no contract read path",
                     project_id,
                     key,
                 )
-                value = _MISSING
-            values[key] = _MISSING if value is _MISSING else deepcopy(value)
+                value = MISSING
+            values[key] = MISSING if value is MISSING else deepcopy(value)
 
         return values
 
@@ -1159,6 +1273,7 @@ class WorkflowEngine:
         contract: Dict[str, Any],
         attempt: int,
         max_attempts: int,
+        reject_feedback: Optional[str] = None,
     ) -> str:
         """Build human-readable feedback injected into the next agent attempt."""
         details = []
@@ -1171,12 +1286,15 @@ class WorkflowEngine:
                 "(values match the state before this node)"
             )
         detail_text = "; ".join(details) if details else "writes contract was not fulfilled"
-        return (
+        contract_feedback = (
             f"Workflow node '{node_id}' requires writes [{', '.join(writes)}]. "
             f"Attempt {attempt}/{max_attempts} did not satisfy the contract: {detail_text}. "
             "Update the required context keys before finishing this phase. "
             "For multiple writes, return a structured object keyed by write name or use context_write."
         )
+        if reject_feedback:
+            return f"Prior rejection feedback: {reject_feedback}\n{contract_feedback}"
+        return contract_feedback
 
     @staticmethod
     def _create_writes_contract_failure(
@@ -1220,7 +1338,6 @@ class WorkflowEngine:
         label = node_label(node)
         if label:
             metadata[TaskSchema.WORKFLOW_NODE_LABEL] = label
-        # Kept when None: a phase with no route onward records a null next step.
         if TaskSchema.NEXT_STEP in node:
             metadata[TaskSchema.NEXT_STEP] = node[TaskSchema.NEXT_STEP]
 
@@ -1282,18 +1399,18 @@ class WorkflowEngine:
 
     # ── rehydration helper (shared by approval_gate + deploy) ────
 
-    def _consume_rehydration_marker(self, project: dict, node_id: str) -> Optional[str]:
-        """Reuse a resolved instance only for its explicit restart marker.
-
-        Fresh loop visits have no marker and request a new review. Consuming
-        a mismatched marker prevents it from affecting a later gate.
-        """
+    def _consume_rehydration_marker(self, project: dict, node_id: str, project_id: str) -> Optional[str]:
+        """Always drop the marker. Return its approval ID only for this gate, project and run."""
         aid = project.pop("_rehydration_approval_id", None)
         if not aid:
             return None
         existing = self.approvals.pending_approvals.get(aid)
         existing_gate = (existing.get("data") or {}).get("gate_node_id") if existing else None
-        if existing and existing_gate == node_id:
+        if (
+            existing and existing_gate == node_id
+            and existing.get("project_id") == project_id
+            and existing.get("run_id") == project.get("run_id")
+        ):
             return aid
         return None
 
@@ -1333,7 +1450,7 @@ class WorkflowEngine:
             # run leaves an unresolved approval card and audit entry the user
             # never acts on. Pop any rehydration marker so a stale one can't
             # mis-route a later gate (mirrors the human path's consume below).
-            self._consume_rehydration_marker(project, node["id"])
+            self._consume_rehydration_marker(project, node["id"], project_id)
             logger.info(
                 "[ENGINE] Auto-approved gate '%s' for %s (approval_mode=%s)",
                 gate_label, project_id, approval_mode,
@@ -1363,13 +1480,30 @@ class WorkflowEngine:
             }
             approval_data["refine_from_approval"] = upstream_reference
 
-        approval_id = self._consume_rehydration_marker(project, node["id"])
+        approval_id = self._consume_rehydration_marker(project, node["id"], project_id)
         if approval_id is None:
             approval_id = await self.approvals.request_approval(
                 project_id, gate_label, approval_data, run_id=run_id
             )
 
+        else:
+            # Revert can leave a later, deleted approval in the live projection.
+            upstream_reference = None
+
+        await self._record_step("set_current_step_approval", run_id, node["id"], approval_id)
         approval = await self.approvals.wait_for_approval(approval_id)
+        followed = {approval_id}
+        while (
+            isinstance(approval, dict)
+            and approval.get("status") == ApprovalStatus.SUPERSEDED
+        ):
+            successor = (approval.get("data") or {}).get("superseded_by_approval_id")
+            if not isinstance(successor, str) or not successor or successor in followed:
+                break
+            followed.add(successor)
+            approval_id = successor
+            await self._record_step("set_current_step_approval", run_id, node["id"], approval_id)
+            approval = await self.approvals.wait_for_approval(approval_id)
         if not approval or approval.get("status") == "timeout":
             return {"status": "timeout"}
         status = approval.get("status")
@@ -1377,6 +1511,11 @@ class WorkflowEngine:
             stored_reference = (approval.get("data") or {}).get(
                 "refine_from_approval"
             )
+            if (
+                isinstance(stored_reference, dict)
+                and stored_reference.get("approval_id") == approval_id
+            ):
+                stored_reference = None
             restore_reference = upstream_reference or stored_reference
             if restore_reference is not None:
                 if not isinstance(restore_reference, dict):
@@ -1396,7 +1535,6 @@ class WorkflowEngine:
                 restored = await publish_workflow_approval(
                     shared_context,
                     self.approvals.message_store,
-                    upstream_approval or {},
                     approval_id=upstream_approval_id,
                     project_id=project_id,
                     run_id=run_id,
@@ -1405,7 +1543,7 @@ class WorkflowEngine:
                 if restored.get("status") != "approved":
                     return restored
             typed_decision = decision_from_approval(approval)
-            return {
+            rejection = {
                 "status": "rejected",
                 "decision": (
                     typed_decision.value
@@ -1417,11 +1555,13 @@ class WorkflowEngine:
                 ),
                 "reason": approval.get("reason") or approval.get("feedback"),
             }
+            if agent_result is None and has_reviewed_work(approval.get("data") or {}):
+                rejection["has_work_result"] = True
+            return rejection
 
         return await publish_workflow_approval(
             shared_context,
             self.approvals.message_store,
-            approval,
             approval_id=approval_id,
             project_id=project_id,
             run_id=run_id,
@@ -1438,19 +1578,8 @@ class WorkflowEngine:
         run_id: Optional[str] = None,
         agent_result: Optional[dict] = None,
     ) -> dict:
-        """Construct approval_data payload for a gate.
-
-        Shared by `_handle_approval_gate` (initial gate creation) and by
-        `_refine_approval_core` (post-refine re-emit) so refined payloads
-        carry the same field shape as freshly minted ones — including
-        `refine_target_node_id`, which the refine endpoint reads to know
-        which upstream phase to re-run without dispatching by gate name.
-
-        Artifacts source-of-truth is the DB artifact_store, not
-        `shared_context["artifacts"]`: the in-memory copy is empty for
-        code-file artifacts (which flow through container/repo + DB), so
-        reading from it left the output approval card with an empty file
-        list while the file was already snapshotted to the DB.
+        """Code-file artifacts come from artifact_store; SharedContext may contain
+        no files even after a checkpoint.
         """
         nodes_map = {n["id"]: n for n in workflow_def.get("nodes", [])}
         gate_node = nodes_map.get(gate_node_id, {})
@@ -1493,6 +1622,8 @@ class WorkflowEngine:
             "gate_label": gate_label,
             "context_snapshot": context_snapshot,
         }
+        if agent_result is not None:
+            approval_data["has_work_result"] = True
         refine_target = self._find_refine_target(workflow_def, gate_node_id)
         interaction_schema = gate_node.get("interaction_schema")
         if isinstance(interaction_schema, dict) and interaction_schema:
@@ -1502,11 +1633,11 @@ class WorkflowEngine:
             if source_node.get("type") == "phase":
                 if agent_result is not None:
                     output = await self._reconstruct_phase_output(
-                        source_node, shared_context, full_ctx
+                        source_node, shared_context, full_ctx, missing=_MISSING
                     )
-                    if output is None:
+                    if output is _MISSING:
                         output = (
-                            ResultSchema.get_output(agent_result)
+                            ResultSchema.get_retry_output(agent_result)
                             if isinstance(agent_result, dict)
                             else agent_result
                         )
@@ -1519,9 +1650,9 @@ class WorkflowEngine:
                     # (inverting _save_contract_outputs) so the re-entered card
                     # shows the output instead of a blank review widget (F4).
                     output = await self._reconstruct_phase_output(
-                        source_node, shared_context, full_ctx
+                        source_node, shared_context, full_ctx, missing=_MISSING
                     )
-                    show_widget = output not in (None, "", {}, [])
+                    show_widget = output is not _MISSING
                 if show_widget:
                     approval_data["interaction_schema"] = (
                         build_agent_result_interaction_schema()
@@ -1558,48 +1689,62 @@ class WorkflowEngine:
         return approval_data
 
     async def _reconstruct_phase_output(
-        self, source_node: dict, shared_context, full_ctx: dict
+        self, source_node: dict, shared_context, full_ctx: dict, *, missing=None
     ):
-        """Read a completed phase's durable output from its declared writes.
+        """Saved contract values survive gate re-entry without a phase result.
 
-        This inverts GenericAgent._save_contract_outputs: a single-key contract
-        stores the whole output, while a multi-key contract splits a dict by key.
-        The durable value is also available after gate re-entry, when the phase
-        result object no longer exists.
+        The caller's sentinel distinguishes absent output from reviewed null.
         """
-        writes = self._get_declared_writes(source_node)
+        writes = declared_writes(source_node)
         if not writes:
-            return None
+            return missing
         reader = getattr(shared_context, "read_context_key_async", None)
+        review_reader = getattr(
+            shared_context, "read_review_context_key_async", None
+        )
 
         async def _read(key):
+            if callable(review_reader):
+                found, value = await review_reader(key)
+                if found:
+                    return value
             if callable(reader):
-                return await reader(key)
-            return full_ctx.get(key)
+                value = await reader(key, _MISSING)
+            else:
+                value = full_ctx.get(key, _MISSING)
+            if isinstance(value, dict) and key in {"plan", "requirements"}:
+                value = deepcopy(value)
+                value.pop("updated_at", None)
+                if key == "requirements":
+                    value.pop("user_prompt", None)
+                if value == {}:
+                    return _MISSING
+            return value
 
         if len(writes) == 1:
-            return await _read(writes[0])
+            value = await _read(writes[0])
+            return missing if value is _MISSING else value
         output: Dict[str, Any] = {}
         for key in writes:
             value = await _read(key)
-            if value not in (None, "", {}, []):
+            if value is not _MISSING:
                 output[key] = value
-        return output or None
+        return output if output else missing
 
     @staticmethod
     def _find_refine_target(workflow_def: dict, gate_node_id: str) -> Optional[str]:
         """BFS back from a gate over incoming edges to the upstream work node.
 
-        Returns the id of the nearest phase / execution / deploy node that
-        feeds this gate. Approval_gate and validator nodes are skipped
-        through so a chain of gates (and any pass-through validators)
-        resolves to the same underlying phase. Returns None when no work
-        node sits upstream (gate immediately follows start, which
-        shouldn't happen in valid DAGs but is handled defensively).
+        Returns the id of the nearest phase / execution / deploy / map node
+        that feeds this gate; approval_gate, validator and tool nodes are
+        walked through, so a chain of gates resolves to the same work node.
+        Returns None when no work node sits upstream (gate immediately
+        follows start, which shouldn't happen in valid DAGs but is handled
+        defensively).
 
-        Stored as `approval.data["refine_target_node_id"]` at gate creation
-        so the refine endpoint never has to traverse the graph at runtime —
-        it reads the field and asks the engine to re-execute that node.
+        Stored as `approval.data["refine_target_node_id"]` at gate creation;
+        the refine endpoint reads it, and `rerun_refine_path` re-runs the
+        path from that node to the gate.
         """
         nodes_map = {n["id"]: n for n in workflow_def.get("nodes", [])}
         edges = workflow_def.get("edges", [])
@@ -1635,20 +1780,10 @@ class WorkflowEngine:
         workflow_def: dict,
         prev_result: Optional[dict] = None,
         reject_feedback: Optional[str] = None,
+        format_only: bool = False,
     ) -> dict:
-        """Execute a single workflow node and return its result.
-
-        Shared work-runner: used by `execute()` while walking the DAG and
-        by `_refine_approval_core` when feedback arrives at a gate and the
-        upstream phase has to re-run in place. Edge traversal stays in
-        `execute()` — this method only runs the node's work, not the
-        routing decision afterwards.
-
-        `reject_feedback` carries a human gate-rejection reason into the
-        re-run phase as retry feedback (phase nodes only).
-
-        `start` / `end` / unknown node types return a sentinel; the caller
-        decides whether reaching them is meaningful.
+        """Does not traverse edges. reject_feedback becomes retry feedback only for phases.
+        Start, end and unknown node types return a sentinel for the caller to interpret.
         """
         # Refinement enters here from a separate request, outside execute().
         project = self.orch.active_projects.get(project_id) or {}
@@ -1656,7 +1791,7 @@ class WorkflowEngine:
             self.orch.storage, self.tracer, project_id, project.get("run_id")
         ):
             return await self._execute_node_in_run(
-                node, project_id, workflow_def, prev_result, reject_feedback
+                node, project_id, workflow_def, prev_result, reject_feedback, format_only
             )
 
     async def rerun_refine_path(
@@ -1668,237 +1803,24 @@ class WorkflowEngine:
         workflow_def: dict,
         feedback: Optional[str] = None,
     ) -> dict:
-        """`feedback` becomes the retry feedback of a map target's item tasks;
-        a phase target is re-run without it."""
-        writes = self._get_declared_writes(target_node)
-        if not writes:
-            return {
-                "status": "failed",
-                "reason": "refine_target_missing_write_contract",
-                "node_id": target_node.get("id"),
-            }
-        try:
-            previous_state = await self._read_context_values(project_id, writes)
-        except Exception as exc:
-            logger.exception(
-                "[REFINE] project_id=%s node_id=%s - failed to capture output state",
-                project_id,
-                target_node.get("id"),
-            )
-            return {
-                "status": "failed",
-                "reason": "refine_snapshot_failed",
-                "error": str(exc),
-            }
-        missing = [key for key, value in previous_state.items() if value is _MISSING]
-        if missing:
-            return {
-                "status": "failed",
-                "reason": "refine_source_output_missing",
-                "missing": missing,
-            }
-        previous_output = (
-            previous_state[writes[0]]
-            if len(writes) == 1
-            else deepcopy(previous_state)
+        return await rerun_refine_path(
+            self,
+            target_node=target_node,
+            gate_node_id=gate_node_id,
+            project_id=project_id,
+            workflow_def=workflow_def,
+            feedback=feedback,
         )
 
-        try:
-            reject_feedback = None
-            if target_node.get("type") == "map":
-                await self._forget_map_progress(project_id, target_node["id"])
-                reject_feedback = feedback
-            result = await self._execute_node(
-                target_node,
-                project_id,
-                workflow_def,
-                prev_result=None,
-                reject_feedback=reject_feedback,
-            )
-            if self._is_failure(result):
-                return await self._rollback_refine_result(
-                    target_node, project_id, previous_state, result
-                )
+    async def restore_refine_state(
+        self, target_node: dict, project_id: str, previous_state: Dict[str, Any]
+    ) -> None:
+        await restore_refine_state(self, target_node, project_id, previous_state)
 
-            nodes = {node["id"]: node for node in workflow_def.get("nodes", [])}
-            edges = workflow_def.get("edges", [])
-            current_id = target_node["id"]
-            visited = {current_id}
-            next_id = self._find_default_edge(current_id, edges)
-            while True:
-                if next_id == gate_node_id:
-                    return {
-                        "status": "approved",
-                        "phase_result": result,
-                        "previous_state": deepcopy(previous_state),
-                    }
-                if not next_id or next_id in visited:
-                    failure = {
-                        "status": "failed",
-                        "reason": "refine_path_invalid",
-                        "node_id": current_id,
-                    }
-                    return await self._rollback_refine_result(
-                        target_node, project_id, previous_state, failure
-                    )
-                visited.add(next_id)
-                node = nodes.get(next_id)
-                if not node or node.get("type") != "validator":
-                    failure = {
-                        "status": "failed",
-                        "reason": "refine_path_unsupported_node",
-                        "node_id": next_id,
-                    }
-                    return await self._rollback_refine_result(
-                        target_node, project_id, previous_state, failure
-                    )
-                validation = await self._run_validator_node(
-                    node,
-                    project_id,
-                    additional_checks=node.get("refine_checks") or [],
-                    extra_context={"refine_previous": previous_output},
-                    bound_outputs=node_bound_outputs(target_node),
-                )
-                if validation.get("status") != "approved":
-                    return await self._rollback_refine_result(
-                        target_node, project_id, previous_state, validation
-                    )
-                current_id = next_id
-                next_id = self._find_edge(current_id, "approved", edges)
-                if next_id is None:
-                    next_id = self._find_default_edge(current_id, edges)
-        except asyncio.CancelledError:
-            try:
-                await self._restore_refine_state(
-                    target_node, project_id, previous_state
-                )
-            except Exception:
-                logger.exception(
-                    "[REFINE] project_id=%s node_id=%s - rollback failed after cancellation",
-                    project_id,
-                    target_node.get("id"),
-                )
-            raise
-        except Exception as exc:
-            logger.exception(
-                "[REFINE] project_id=%s node_id=%s - refine execution failed",
-                project_id,
-                target_node.get("id"),
-            )
-            return await self._rollback_refine_result(
-                target_node,
-                project_id,
-                previous_state,
-                {
-                    "status": "failed",
-                    "reason": "refine_execution_exception",
-                    "error": str(exc),
-                },
-            )
+    refine_state_from_approval = staticmethod(refine_state_from_approval)
 
     async def _forget_map_progress(self, project_id: str, node_id: str) -> None:
-        run_id = self._get_project(project_id).get("run_id")
-        await MapProgress(self.orch.storage, run_id, node_id).clear()
-
-    async def _rollback_refine_result(
-        self,
-        target_node: dict,
-        project_id: str,
-        previous_state: Dict[str, Any],
-        result: dict,
-    ) -> dict:
-        try:
-            await self._restore_refine_state(
-                target_node, project_id, previous_state
-            )
-        except Exception as exc:
-            logger.exception(
-                "[REFINE] project_id=%s node_id=%s - output rollback failed",
-                project_id,
-                target_node.get("id"),
-            )
-            return {
-                "status": "failed",
-                "reason": "refine_rollback_failed",
-                "error": str(exc),
-                "cause": result,
-            }
-        return result
-
-    async def _restore_refine_state(
-        self,
-        target_node: dict,
-        project_id: str,
-        previous_state: Dict[str, Any],
-    ) -> None:
-        await self._restore_refine_values(target_node, project_id, previous_state)
-        if target_node.get("type") == "map":
-            # The discarded run's items must not be reused by the next entry.
-            await self._forget_map_progress(project_id, target_node["id"])
-
-    async def _restore_refine_values(
-        self,
-        target_node: dict,
-        project_id: str,
-        previous_state: Dict[str, Any],
-    ) -> None:
-        shared_context = self._get_project(project_id)["shared_context"]
-        writes = self._get_declared_writes(target_node)
-        restore_values = {}
-        for key in writes:
-            if key not in previous_state or previous_state[key] is _MISSING:
-                raise ValueError(f"Missing rollback value for context key '{key}'")
-            restore_values[key] = deepcopy(previous_state[key])
-        exact_restorer = getattr(
-            shared_context, "restore_context_keys_exact", None
-        )
-        if asyncio.iscoroutinefunction(exact_restorer):
-            await exact_restorer(restore_values)
-            return
-
-        failed = []
-        for key in writes:
-            try:
-                await shared_context.write_context_key(
-                    key, restore_values[key]
-                )
-            except Exception:
-                failed.append(key)
-                logger.exception(
-                    "[REFINE] project_id=%s node_id=%s key=%s - context key restore failed",
-                    project_id,
-                    target_node.get("id"),
-                    key,
-                )
-        if failed:
-            raise RuntimeError(
-                f"Failed to restore context keys: {', '.join(failed)}"
-            )
-
-    @classmethod
-    def _refine_state_from_approval(
-        cls,
-        target_node: dict,
-        approval_data: dict,
-        fallback_state: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        writes = cls._get_declared_writes(target_node)
-        snapshot = approval_data.get("context_snapshot") or {}
-        custom = snapshot.get("custom") if isinstance(snapshot, dict) else {}
-        output = (approval_data.get("agent_result") or {}).get("output", _MISSING)
-        restored = {}
-        for key in writes:
-            if isinstance(snapshot, dict) and key in snapshot:
-                restored[key] = deepcopy(snapshot[key])
-            elif isinstance(custom, dict) and key in custom:
-                restored[key] = deepcopy(custom[key])
-            elif len(writes) == 1 and output is not _MISSING:
-                restored[key] = deepcopy(output)
-            elif isinstance(output, dict) and key in output:
-                restored[key] = deepcopy(output[key])
-            elif key in fallback_state:
-                restored[key] = deepcopy(fallback_state[key])
-        return restored
+        await forget_map_progress(self, project_id, node_id)
 
     async def _execute_node_in_run(
         self,
@@ -1907,6 +1829,7 @@ class WorkflowEngine:
         workflow_def: dict,
         prev_result: Optional[dict],
         reject_feedback: Optional[str],
+        format_only: bool = False,
     ) -> dict:
         node_type = node.get("type")
         default_reads = workflow_def.get("default_reads")
@@ -1927,11 +1850,15 @@ class WorkflowEngine:
                     workflow_def,
                 )
             ):
-                phase_node[TaskSchema.SUPPRESS_ASSISTANT_MESSAGE] = True
+                phase_node = {
+                    **phase_node,
+                    TaskSchema.SUPPRESS_ASSISTANT_MESSAGE: True,
+                }
             return await self._run_phase_node(
                 phase_node, project_id, prev_result,
                 default_reads=default_reads,
                 reject_feedback=reject_feedback,
+                format_only=format_only,
                 execution_mode=execution_mode,
             )
         if node_type == "approval_gate":
@@ -1959,6 +1886,7 @@ class WorkflowEngine:
             return await self._run_validator_node(
                 node,
                 project_id,
+                workflow_def,
                 bound_outputs=self._validator_bound_outputs(node["id"], workflow_def),
             )
         return {"status": "skipped", "node_type": node_type}
@@ -2031,11 +1959,8 @@ class WorkflowEngine:
                 "execution_result": execution_result,
             }
 
-        # Post-execution infrastructure (container sync, artifacts)
         final_artifacts = []
         try:
-            if hasattr(self.orch, '_sync_container_to_repo'):
-                await self.orch._sync_container_to_repo(project_id)
             if hasattr(self.orch, '_prepare_final_artifacts'):
                 final_artifacts = await self.orch._prepare_final_artifacts(
                     project_id, project, shared_context
@@ -2099,7 +2024,7 @@ class WorkflowEngine:
             # deploy_data so _execute_deploy's data lookup and per-approval_id
             # idempotency behave exactly as on the human path. Pop any stale
             # rehydration marker defensively.
-            self._consume_rehydration_marker(project, node["id"])
+            self._consume_rehydration_marker(project, node["id"], project_id)
             approval = {
                 "approval_id": f"auto-deploy-{project_id}-{node['id']}",
                 "project_id": project_id,
@@ -2110,19 +2035,14 @@ class WorkflowEngine:
             }
             logger.info("[ENGINE] Auto-approved deploy for %s (slug=%s), executing", project_id, base_slug)
         else:
-            # Request deploy approval (shows card to user). Re-use the rehydration
-            # marker'd approval if ensure_workflow_running spawned us — otherwise
-            # mint fresh via request_approval. Same race the approval_gate marker
-            # closes: a reject during the FSM-spawn → request_approval window
-            # would otherwise slip past PENDING/APPROVED-only dedup and mint a
-            # duplicate "Deploy application" card after a successful reject.
             logger.info("[ENGINE] Requesting deploy approval for %s (slug=%s)", project_id, base_slug)
-            approval_id = self._consume_rehydration_marker(project, node["id"])
+            approval_id = self._consume_rehydration_marker(project, node["id"], project_id)
             if approval_id is None:
                 approval_id = await self.approvals.request_approval(
                     project_id, "deploy", deploy_data, run_id=run_id
                 )
 
+            await self._record_step("set_current_step_approval", run_id, node["id"], approval_id)
             # Wait for user to approve/reject
             approval = await self.approvals.wait_for_approval(approval_id)
             if not approval or approval.get("status") in ("timeout", "rejected"):
@@ -2145,13 +2065,8 @@ class WorkflowEngine:
             return {"status": "completed", "project_id": project_id, "deploy": "failed", "error": str(e)}
 
     async def _run_validator_node(
-        self,
-        node: dict,
-        project_id: str,
-        *,
-        additional_checks: Optional[List[dict]] = None,
-        extra_context: Optional[Dict[str, Any]] = None,
-        bound_outputs: Collection[str] = (),
+        self, node: dict, project_id: str, workflow_def: Optional[dict] = None,
+        *, additional_checks=None, extra_context=None, bound_outputs: Collection[str] = ()
     ) -> dict:
         """Run a validator node's checks against the project's SharedContext.
 
@@ -2163,11 +2078,18 @@ class WorkflowEngine:
         project = self._get_project(project_id)
         shared_context = project["shared_context"]
         checks = [*(node.get("checks") or []), *(additional_checks or [])]
+        phase_output_schemas = {
+            phase["id"]: phase[TaskSchema.OUTPUT_SCHEMA]
+            for phase in (workflow_def or {}).get("nodes", [])
+            if phase.get("type") == "phase"
+            and isinstance(phase.get(TaskSchema.OUTPUT_SCHEMA), dict)
+        }
         result = await ValidatorRunner().run(
             checks,
             shared_context,
             extra_context=extra_context,
             bound_outputs=bound_outputs,
+            phase_output_schemas=phase_output_schemas,
         )
         if result.get("config_errors"):
             logger.warning(
@@ -2219,46 +2141,64 @@ class WorkflowEngine:
 
     # ── lifecycle helpers ────────────────────────────────────────
 
-    async def _finalize_workflow(self, project_id: str, last_result: Optional[dict]):
-        """Mark workflow as completed at end node."""
-        if last_result and last_result.get("status") == "completed":
-            try:
-                project = self._get_project(project_id)
-                project["status"] = "completed"
-                await self.orch.storage.save_project(project_id, {
-                    "user_prompt": project.get("user_prompt", ""),
-                    "title": project.get("title", ""),
-                    "status": "completed",
-                    "current_phase": "completed",
-                    "approval_mode": project.get("approval_mode", "human"),
-                    "created_at": project.get("created_at"),
-                    "metadata": project.get("metadata", {}),
-                })
-                # Finalize the run record too. This save path updates the project but
-                # never touched the runs collection, so run_status stayed "running" and
-                # workflow_phase "requirements" (their run-creation defaults) — the Runs
-                # panel showed a completed project as still running. update_project_status
-                # cascades to the run; this manual save does not, so finalize explicitly.
-                run_id = project.get("run_id")
-                if run_id:
-                    try:
-                        await self.orch.storage.update_run_status(run_id, "completed")
-                        await self.orch.storage.update_run_phase(run_id, "completed")
-                    except Exception as run_err:
-                        logger.warning("[ENGINE] Failed to finalize run %s: %s", run_id, run_err)
-                await self.event_emitter.emit(EventSchema.PROJECT_COMPLETED, project.get("run_id"), {
-                    "project_id": project_id,
-                })
-                mcpx = getattr(self.orch, "mcp_executor", None)
-                if mcpx is not None and hasattr(mcpx, "finalize_project_mcp_runtimes"):
-                    try:
-                        await mcpx.finalize_project_mcp_runtimes(project_id)
-                    except Exception as mcp_err:
-                        logger.warning(
-                            "[ENGINE] MCP finalize failed project_id=%s: %s", project_id, mcp_err
-                        )
-            except Exception as e:
-                logger.warning("[ENGINE] Finalize failed: %s", e)
+    async def _finalize_workflow(self, project_id: str):
+        ref = current_attempt()
+        if ref is not None:
+            receipt = await self.orch.storage.finish_terminal_attempt(
+                ref.project_id,
+                ref.run_id,
+                ref.attempt_id,
+                "completed",
+                phase="completed",
+                event_payload={"project_id": project_id},
+            )
+            if receipt.get("current_attempt") is False:
+                raise TerminalTransitionConflict("Workflow attempt has been superseded")
+            project = self._get_project(project_id)
+            project["status"] = "completed"
+            project["current_phase"] = "completed"
+            await self.event_emitter.publish_existing(receipt["event"])
+            mcpx = getattr(self.orch, "mcp_executor", None)
+            if mcpx is not None and hasattr(mcpx, "finalize_project_mcp_runtimes"):
+                try:
+                    await mcpx.finalize_project_mcp_runtimes(project_id)
+                except Exception as exc:
+                    logger.warning("[FINALIZE] project_id=%s MCP cleanup failed: %s", project_id, exc)
+            return
+        try:
+            project = self._get_project(project_id)
+            project["status"] = "completed"
+            project["current_phase"] = "completed"
+            await self.orch.storage.save_project(project_id, {
+                "user_prompt": project.get("user_prompt", ""),
+                "title": project.get("title", ""),
+                "status": "completed",
+                "current_phase": "completed",
+                "approval_mode": project.get("approval_mode", "human"),
+                "created_at": project.get("created_at"),
+                "metadata": project.get("metadata", {}),
+            })
+            # save_project does not cascade terminal status to the run.
+            run_id = project.get("run_id")
+            if run_id:
+                try:
+                    await self.orch.storage.update_run_status(run_id, "completed")
+                    await self.orch.storage.update_run_phase(run_id, "completed")
+                except Exception as run_err:
+                    logger.warning("[ENGINE] Failed to finalize run %s: %s", run_id, run_err)
+            await self.event_emitter.emit(EventSchema.PROJECT_COMPLETED, project.get("run_id"), {
+                "project_id": project_id,
+            })
+            mcpx = getattr(self.orch, "mcp_executor", None)
+            if mcpx is not None and hasattr(mcpx, "finalize_project_mcp_runtimes"):
+                try:
+                    await mcpx.finalize_project_mcp_runtimes(project_id)
+                except Exception as mcp_err:
+                    logger.warning(
+                        "[ENGINE] MCP finalize failed project_id=%s: %s", project_id, mcp_err
+                    )
+        except Exception as e:
+            logger.warning("[ENGINE] Finalize failed: %s", e)
 
     async def _handle_workflow_failure(self, project_id: str, result: dict):
         if self.orch._is_cancelled(project_id):
@@ -2266,6 +2206,42 @@ class WorkflowEngine:
                 "[ENGINE] project_id=%s already cancelled — skipping failure cascade",
                 project_id,
             )
+            return
+        ref = current_attempt()
+        if ref is not None:
+            error_text = result.get("error") or result.get("reason") or str(result)
+            error_type = result.get("error_type")
+            project = self._get_project(project_id)
+            receipt = await self.orch.storage.finish_terminal_attempt(
+                ref.project_id,
+                ref.run_id,
+                ref.attempt_id,
+                "failed",
+                phase=project.get("current_phase") or "requirements",
+                reason=error_text,
+                event_payload={
+                    "project_id": project_id,
+                    "error": error_text,
+                    "error_type": error_type,
+                },
+            )
+            if receipt.get("current_attempt") is False:
+                raise TerminalTransitionConflict("Workflow attempt has been superseded")
+            project["status"] = "failed"
+            await self.event_emitter.publish_existing(receipt["event"])
+            message_store = getattr(self.orch, "message_store", None)
+            if message_store is not None:
+                chat_content, chat_data = build_failure_chat_message(result)
+                try:
+                    await message_store.append_system_message(
+                        project_id,
+                        "error",
+                        chat_content,
+                        run_id=ref.run_id,
+                        data=chat_data,
+                    )
+                except Exception as exc:
+                    logger.warning("[FINALIZE] project_id=%s failure message write failed: %s", project_id, exc)
             return
         logger.error(
             "[ENGINE] Workflow failed for %s: %s", project_id, failure_for_log(result)
@@ -2321,11 +2297,20 @@ class WorkflowEngine:
         except Exception:
             pass
 
-    async def _emit_phase_event(self, phase_label: str, project_id: str, status: str):
+    async def _emit_phase_event(
+        self,
+        phase_label: str,
+        project_id: str,
+        status: str,
+        *,
+        node_id: Optional[str] = None,
+    ):
         """Emit phase started/completed event."""
         try:
             project = self._get_project(project_id)
-            await self.phase_runner.emit_phase_event(phase_label, project_id, status, project)
+            await self.phase_runner.emit_phase_event(
+                phase_label, project_id, status, project, node_id=node_id
+            )
         except Exception as e:
             logger.warning("[ENGINE] Phase event emit failed: %s", e)
 
@@ -2351,6 +2336,21 @@ class WorkflowEngine:
         if not project:
             raise ValueError(f"Project {project_id} not found in active projects")
         return project
+
+    async def _record_step(self, write_name: str, run_id: Optional[str], *args: str) -> None:
+        write = getattr(self.orch.storage, write_name, None)
+        if not run_id or not inspect.iscoroutinefunction(write):
+            return
+        try:
+            await write(run_id, *args)
+        except Exception as exc:
+            logger.warning(
+                "[ENGINE] run_id=%s write=%s args=%s — run step not recorded: %s",
+                run_id,
+                write_name,
+                args,
+                exc,
+            )
 
     @staticmethod
     def _task_result_is_failed(task_result: dict) -> bool:
@@ -2381,6 +2381,41 @@ class WorkflowEngine:
         status = result.get("status", "")
         return status in ("failed", "cancelled")
 
+    @staticmethod
+    def _is_output_schema_violation(result: Optional[dict]) -> bool:
+        return bool(
+            isinstance(result, dict)
+            and result.get("error_type") == "output_schema_violation"
+        )
+
+    @staticmethod
+    def _is_recoverable_phase_output_finalization_failure(result: Optional[dict]) -> bool:
+        if (
+            not isinstance(result, dict)
+            or result.get("error_type") != "phase_output_finalization_failed"
+        ):
+            return False
+        output = ResultSchema.get_output(result)
+        return isinstance(output, str) and bool(output.strip())
+
+    @staticmethod
+    def _build_output_schema_retry_feedback(result: dict) -> str:
+        error = result.get("output_schema_error") or {}
+        path = error.get("path") or "/"
+        expected = error.get("expected") or "the required schema"
+        got = error.get("got") or "an invalid value"
+        return (
+            f"Correct only the final output format at {path}: expected {expected}, got {got}. "
+            "Reuse the previous result; do not collect data or call tools."
+        )
+
+    @staticmethod
+    def _build_phase_output_finalization_retry_feedback() -> str:
+        return (
+            "The previous tool run collected the data, but final JSON formatting failed. "
+            "Reuse the collected output in previous_output; do not call tools or collect data again."
+        )
+
     # ── run guards (AppFactory-77 Part B, ADR-0012) ───────────────────
 
     @classmethod
@@ -2407,16 +2442,9 @@ class WorkflowEngine:
         return cls._MAX_ITERATIONS
 
     @staticmethod
-    def _resolve_validator_retry_cap(node: dict) -> Optional[int]:
-        """Per-validator reject→retry budget (AppFactory-77 F3, ADR-0011), or None if off.
-
-        Reads a raw Mongo doc (no Pydantic gate at run time — mirror
-        _resolve_max_iterations), so a malformed value falls back to None: guard
-        off = pre-existing behavior, where the validator→rejected→phase loop is
-        bounded only by the global max_iterations. Save-time validation
-        (workflow_definitions._validate_validator_node_contract) already rejects
-        malformed values, so this fallback only shields hand-edited/legacy docs.
-        """
+    def _resolve_reject_retry_cap(node: dict) -> Optional[int]:
+        """`max_reject_retries` of a validator or map node; None when absent or
+        malformed, so a hand-edited document runs uncapped instead of crashing."""
         raw = node.get("max_reject_retries")
         if raw is None or isinstance(raw, bool):
             return None
@@ -2425,6 +2453,34 @@ class WorkflowEngine:
         except (TypeError, ValueError):
             return None
         return cap if cap >= 0 else None
+
+    @classmethod
+    def _reject_budget_spent(cls, node: dict, reject_counts: dict) -> bool:
+        """Counts one more rejection of ``node``; True once it exceeds the cap.
+        cap=N allows N rejections that retry; the (N+1)th fails the run."""
+        cap = cls._resolve_reject_retry_cap(node)
+        if cap is None:
+            return False
+        count = reject_counts.get(node["id"], 0) + 1
+        reject_counts[node["id"]] = count
+        return count > cap
+
+    @classmethod
+    def _retries_phrase(cls, node: dict) -> str:
+        cap = cls._resolve_reject_retry_cap(node)
+        return f"{cap} retr{'y' if cap == 1 else 'ies'}"
+
+    @classmethod
+    def _map_retry_limit_failure(cls, node: dict, result: dict) -> dict:
+        return {
+            **result,
+            "reason": "map_retry_limit_exhausted",
+            "cause": result.get("reason"),
+            "error": (
+                f"Map node '{node['id']}' still failing after {cls._retries_phrase(node)}: "
+                + (result.get("error") or "")
+            ).strip(),
+        }
 
     @staticmethod
     def _resolve_run_deadline(workflow_def: dict) -> Optional[float]:
@@ -2561,6 +2617,13 @@ class WorkflowEngine:
                     raise ValueError(
                         f"Phase node '{n['id']}' uses direct selection but has no agent_type"
                     )
+                if n.get(TaskSchema.OUTPUT_SCHEMA) is not None:
+                    try:
+                        validate_phase_output_schema(n[TaskSchema.OUTPUT_SCHEMA])
+                    except PhaseOutputSchemaError as exc:
+                        raise ValueError(
+                            f"Phase node '{n['id']}' output_schema is not valid: {exc}"
+                        ) from exc
             elif n.get("type") == "a2a_agent":
                 if not n.get("server_id"):
                     raise ValueError(f"A2A node '{n['id']}' must define 'server_id'")
@@ -2586,16 +2649,82 @@ class WorkflowEngine:
                 if errors:
                     raise ValueError(errors[0])
 
+        WorkflowEngine._validate_phase_output_schema_check_sources(nodes, edges)
+
         # Cycle detection (ignoring gate rejected back-edges)
         WorkflowEngine._check_no_cycles(nodes, edges)
+
+    @staticmethod
+    def _validate_phase_output_schema_check_sources(nodes: list, edges: list) -> None:
+        phases = {node.get("id"): node for node in nodes if node.get("type") == "phase"}
+        forward: Dict[str, List[str]] = {}
+        for edge in edges:
+            if edge.get("condition") == "rejected":
+                continue
+            forward.setdefault(edge["from"], []).append(edge["to"])
+        for validator in (node for node in nodes if node.get("type") == "validator"):
+            for check in validator.get("checks") or []:
+                if not isinstance(check, dict) or check.get("kind") != "phase_output_schema":
+                    continue
+                source_id = check.get("source_phase_id")
+                source = phases.get(source_id)
+                key = check.get("key")
+                if source is None:
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' references unknown phase '{source_id}'"
+                    )
+                if not isinstance(source.get(TaskSchema.OUTPUT_SCHEMA), dict):
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' source phase '{source_id}' has no output_schema"
+                    )
+                writes = source.get(TaskSchema.WRITES) or []
+                if not isinstance(writes, list):
+                    raise ValueError(f"Phase node '{source_id}' writes must be a list")
+                if isinstance(key, str) and key != key.strip():
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' key must not contain surrounding whitespace"
+                    )
+                if len(writes) != 1:
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' source phase '{source_id}' "
+                        "must have exactly one write; use json_schema to check "
+                        "one key of a multi-write phase"
+                    )
+                if key not in writes:
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' key '{key}' is not written by phase '{source_id}'"
+                    )
+                if key in WRITABLE_CONTEXT_KEYS:
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' cannot use phase_output_schema "
+                        f"on '{key}': this context key changes the saved shape; use json_schema"
+                    )
+                if not WorkflowEngine._has_forward_path(source_id, validator["id"], forward):
+                    raise ValueError(
+                        f"Validator node '{validator['id']}' must run after phase '{source_id}'"
+                    )
+
+    @staticmethod
+    def _has_forward_path(source: str, target: str, edges: Dict[str, List[str]]) -> bool:
+        pending = deque([source])
+        visited: set[str] = set()
+        while pending:
+            current = pending.popleft()
+            if current == target:
+                return True
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(edges.get(current, []))
+        return False
 
     @staticmethod
     def _check_no_cycles(nodes: list, edges: list) -> None:
         """Kahn's algorithm — raises ``ValueError`` if a cycle is detected.
 
         Rejected edges from ``approval_gate``, ``validator`` and ``map`` nodes
-        are excluded because they represent controlled retry loops (e.g.
-        reject → re-run phase), not true infinite cycles.
+        are excluded: a gate loop ends with a human, and validator and map loops
+        stop at the node's ``max_reject_retries`` or the run's ``max_iterations``.
         """
         node_types = {n["id"]: n.get("type") for n in nodes}
         adjacency: Dict[str, List[str]] = {n["id"]: [] for n in nodes}
@@ -3047,6 +3176,7 @@ class WorkflowEngine:
         baseline = await self._capture_a2a_writes_baseline(project_id, writes)
 
         cancelled = False
+        project_stop_requested = False
         standard_poll_cursor_opened = False
         local_exit_requires_remote_cancel = False
         remote_cancellation_pending = False
@@ -3456,6 +3586,7 @@ class WorkflowEngine:
                     run_id=run_id,
                     artifacts=final_artifacts,
                     node_id=node["id"],
+                    creator={"kind": "a2a", "agent": agent_name or server_id},
                 )
 
             if completed:
@@ -3794,7 +3925,9 @@ class WorkflowEngine:
             # torn-down scope without cancelling this Task; it must not cause a
             # destructive remote side effect. Both cases are re-raised unchanged.
             project = self.orch.active_projects.get(project_id) or {}
-            genuine_cancel = is_genuinely_cancelled(project.get("token"))
+            token = project.get("token")
+            project_stop_requested = bool(token and token.is_cancelled())
+            genuine_cancel = is_genuinely_cancelled(token)
             cancelled = True
             local_exit_requires_remote_cancel = genuine_cancel
             if not genuine_cancel:
@@ -3850,6 +3983,32 @@ class WorkflowEngine:
                     reason="local_workflow_exit",
                 )
                 remote_cancellation_pending = not remote_cancellation_resolved
+
+            if cancelled and project_stop_requested and run_id:
+                try:
+                    cursor = await self.orch.storage.get_a2a_task_state(
+                        project_id=project_id, node_id=node["id"], run_id=run_id,
+                    )
+                    if (
+                        cursor
+                        and cursor.get("status") == "pending_submit"
+                        and not cursor.get("task_id")
+                    ):
+                        await self.orch.storage.set_run_resume_blocked(
+                            run_id, "a2a_submission_outcome_unknown"
+                        )
+                        await self.orch.storage.close_pending_a2a_submission(
+                            project_id=project_id,
+                            node_id=node["id"],
+                            run_id=run_id,
+                            final_status="a2a_submission_outcome_unknown",
+                        )
+                except Exception:
+                    logger.exception(
+                        "[A2A_RECOVER] project_id=%s node_id=%s "
+                        "action=close_cancelled_submission status=retry_pending",
+                        project_id, node["id"],
+                    )
 
             # AppFactory-280: close the durable cursor only on a clean in-process exit
             # (success, business failure, or a caught exception turned into a typed
@@ -4546,45 +4705,17 @@ class WorkflowEngine:
             run_id: Optional[str],
             artifacts: List[Dict[str, Any]],
             node_id: Optional[str] = None,
+            creator: Optional[Dict[str, Any]] = None,
     ):
-        """Save A2A artifacts to file_artifacts with versioning.
-
-        Parts become files in the artifact_store so the Artifacts tab — which reads
-        ArtifactStore.get_all_files — surfaces them. Previously these were
-        written to the snapshots collection under type "a2a_artifact", which
-        no tab reads, so they never appeared anywhere.
-
-        They go straight to save_file rather than through
-        snapshot_from_artifacts: that path's should_include_file() allowlist is
-        built for container scrapes and omits .geojson, so it would silently
-        drop every GeoJSON layer an agent returns.
-        """
-        store = getattr(self.orch, "artifact_store", None)
-        if store is None:
-            logger.warning(
-                "[ENGINE] No artifact_store; cannot persist %d A2A artifact(s) for %s",
-                len(artifacts), project_id,
-            )
-            return
-
-        scope = a2a_artifact_scope(run_id, node_id)
-        used_paths: set = set()
-        for artifact in artifacts:
-            for path, content in a2a_artifact_to_files(artifact, scope):
-                path = dedupe_a2a_path(path, used_paths)
-                try:
-                    result = await store.save_file(project_id, path, content, run_id)
-                    if result.get("status") in {"created", "updated"}:
-                        logger.debug("[ENGINE] Saved A2A artifact file '%s'", path)
-                    else:
-                        # save_file signals a refusal (e.g. an oversized file whose
-                        # spill failed) by return value, not by raising.
-                        logger.warning(
-                            "[ENGINE] A2A artifact file '%s' not saved: %s",
-                            path, result.get("reason") or result.get("status"),
-                        )
-                except Exception as e:
-                    logger.warning("[ENGINE] Failed to save A2A artifact file '%s': %s", path, e)
+        await save_a2a_outputs(
+            artifacts,
+            a2a_artifact_scope(run_id, node_id),
+            project_id=project_id,
+            run_id=run_id,
+            creator=creator,
+            container_manager=getattr(self.orch, "container_manager", None),
+            artifact_store=getattr(self.orch, "artifact_store", None),
+        )
 
     async def _append_a2a_chat_message(
             self,

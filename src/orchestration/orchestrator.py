@@ -12,42 +12,63 @@ Thin coordinator that delegates to specialized managers:
 from typing import Dict, List, Any, Optional, Set
 from pathlib import Path
 import asyncio
+import inspect
 import json
 import logging
 import os
 
 from agents.generic_agent import GenericAgent
 from agents.run_rehydration import (
-    attempt_has_outcome_unknown,
+    RUNTIME_LOSSES_BEFORE_STOP,
     find_interrupted_attempt,
     last_completed_node_attempt,
+    next_runtime_loss,
 )
 from context.shared_context import SharedContext
+from llm.connection_profile import route_project_workflow
 from orchestration.snapshot_manager import SnapshotManager
 from orchestration.auction import TaskAuction
 from orchestration.approval_manager import ApprovalManager
+from orchestration.approval_versions import settle_versions
 from orchestration.project_manager import ProjectManager
 from orchestration.phase_runner import PhaseRunner
 from orchestration.task_executor import TaskExecutor
 from orchestration.revert_manager import RevertManager
 from orchestration.workflow_engine import WorkflowEngine
-from orchestration.backend_boot import build_recovery_metadata
+from orchestration.workflow_next_step import nodes_downstream
+from orchestration.backend_boot import (
+    build_recovery_metadata,
+    classify_recovery_cause,
+    get_backend_boot_id,
+)
 from orchestration.workflow_task_lifecycle import (
-    EXTERNAL_TOOL_OUTCOME_UNKNOWN,
+    REPEATED_RUNTIME_LOSS,
     ResumeBlockedLookupError,
     TOOL_INTERRUPTED_BEFORE_RESULT,
 )
 from orchestration.a2a_cancellation_wal import A2ACancellationWal
 from integrations import A2AClientFactory
-from a2a.utils.errors import TaskNotFoundError
-from config.seed import seed_workflows
-from orchestration.project_workflow import resolve_project_workflow
+from integrations.a2a_output_modes import A2AOutputModeError
+from a2a.utils.errors import TaskNotCancelableError, TaskNotFoundError
+from orchestration.project_configuration import (
+    ProjectConfigurationMissingError,
+    log_configuration_source,
+    referenced_configuration_id,
+    require_project_configuration,
+)
+from orchestration.project_workflow import WorkflowUnavailableError, resolve_project_workflow
+from orchestration.sandbox_lifecycle import (
+    decision_sandbox_work,
+    project_sandbox_work,
+    sandbox_change_events,
+)
+from orchestration.terminal_attempt import TerminalAttemptRef, bind_attempt, reset_attempt
+from storage.terminal_transition import TerminalTransitionConflict
 from telemetry.run_scope import run_trace_scope
 from telemetry.tracer import get_tracer, create_task_with_context
 from schemas import (
     TaskSchema,
     ResultSchema,
-    ApprovalStatus,
     ApprovalType,
     ApprovalSchema,
     EventSchema,
@@ -66,7 +87,11 @@ class Orchestrator:
 
     _A2A_CANCELLATION_FOREGROUND_TIMEOUT_SECONDS = 1.0
     _A2A_CANCELLATION_RETRY_BACKOFF_CAP_SECONDS = 300
-    
+    _A2A_TERMINAL_STATES = {
+        "TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED",
+        "TASK_STATE_REJECTED",
+    }
+
     def __init__(
         self,
         storage_backend,
@@ -85,6 +110,8 @@ class Orchestrator:
         self.tool_registry = tool_registry
         self.event_emitter = event_emitter
         self.container_manager = container_manager
+        if container_manager is not None and event_emitter is not None:
+            container_manager.on_sandbox_change = sandbox_change_events(event_emitter)
         self.deploy_service = deploy_service
         self.message_store = message_store
         self.artifact_store = artifact_store
@@ -111,6 +138,10 @@ class Orchestrator:
         # wasted await — but tracking avoids the waste entirely.
         self._deploy_executor_tasks: Dict[str, asyncio.Task] = {}
         
+        # Owned by sandbox_lifecycle.project_sandbox_work.
+        self._sandbox_work_counts: Dict[str, int] = {}
+        self._sandbox_close_tasks: Dict[str, asyncio.Task] = {}
+
         # Auction system
         self.auction = TaskAuction(timeout=10)
         self.auction.set_event_emitter(event_emitter)
@@ -182,6 +213,19 @@ class Orchestrator:
     async def update_project_status(self, project_id: str, status: str) -> None:
         """Update project status atomically (memory + DB)."""
         await self.projects.update_project_status(project_id, status)
+
+    def reassign_active_run_config_ids(
+        self,
+        *,
+        from_ids: list[str] | set[str],
+        to_run_config_id: str,
+        tenant_id: str | None = None,
+    ) -> int:
+        return self.projects.reassign_active_run_config_ids(
+            from_ids=from_ids,
+            to_run_config_id=to_run_config_id,
+            tenant_id=tenant_id,
+        )
     
     # === Agent Registration ===
     def register_agent(self, agent):
@@ -233,6 +277,7 @@ class Orchestrator:
         project_name: Optional[str] = None,
         approval_mode: Optional[str] = None,
         api_key_override: Optional[str] = None,
+        explicit_bifrost_key: Optional[str] = None,
         model_override: Optional[str] = None,
         fallback_models_override: Optional[List[str]] = None,
         force_model: bool = False,
@@ -242,6 +287,8 @@ class Orchestrator:
         reasoning_effort: Optional[str] = None,
         temperature: Optional[float] = None,
         created_by: Optional[str] = None,
+        llm_connection_identity: Optional[Dict[str, Any]] = None,
+        project_configuration: Optional[Dict[str, Any]] = None,
     ) -> str:
         return await self.projects.start_project(
             user_prompt=user_prompt,
@@ -249,6 +296,7 @@ class Orchestrator:
             project_name=project_name,
             approval_mode=approval_mode,
             api_key_override=api_key_override,
+            explicit_bifrost_key=explicit_bifrost_key,
             model_override=model_override,
             fallback_models_override=fallback_models_override,
             force_model=force_model,
@@ -258,6 +306,8 @@ class Orchestrator:
             reasoning_effort=reasoning_effort,
             temperature=temperature,
             created_by=created_by,
+            llm_connection_identity=llm_connection_identity,
+            project_configuration=project_configuration,
         )
     
     async def cancel_project(
@@ -267,23 +317,114 @@ class Orchestrator:
         *,
         already_locked: bool = False,
     ):
-        try:
-            await self.request_active_a2a_task_cancellation(project_id, reason=reason)
-        except Exception:
-            logger.exception(
-                "[A2A_RECOVER] project_id=%s action=project_cancel_remote status=failed",
-                project_id,
-            )
-        finally:
-            await self.projects.cancel_project(
-                project_id, reason, already_locked=already_locked
-            )
+        async with project_sandbox_work(self, project_id):
+            try:
+                await self.request_active_a2a_task_cancellation(project_id, reason=reason)
+            except Exception:
+                logger.exception(
+                    "[A2A_RECOVER] project_id=%s action=project_cancel_remote status=failed",
+                    project_id,
+                )
+            finally:
+                await self.projects.cancel_project(
+                    project_id, reason, already_locked=already_locked
+                )
+            wait_for_stop = getattr(self.projects, "wait_for_task_completion", None)
+            if inspect.iscoroutinefunction(wait_for_stop) and await wait_for_stop(project_id):
+                if already_locked:
+                    await self._close_pending_a2a_submission_after_stop(project_id)
+                else:
+                    async with self.projects.get_lock(project_id):
+                        await self._close_pending_a2a_submission_after_stop(project_id)
 
     async def _cancel_project_holding_lock(
         self, project_id: str, reason: str = "Cancelled by user"
     ):
         """For revert paths that already hold ``projects.get_lock(project_id)``."""
         await self.cancel_project(project_id, reason, already_locked=True)
+
+    async def _stop_for_revert_holding_lock(
+        self, project_id: str, reason: str = "Reverting project"
+    ):
+        active_run = await self.storage.get_active_run(project_id)
+        if not active_run:
+            raise TerminalTransitionConflict("Revert has no active run")
+        if not active_run.get("resume_blocked_reason"):
+            await self.storage.set_run_resume_blocked(
+                active_run["run_id"], "revert_in_progress"
+            )
+        try:
+            await self.request_active_a2a_task_cancellation(project_id, reason=reason)
+        finally:
+            await self.projects.stop_for_revert(project_id)
+        if not await self.projects.wait_for_task_completion(project_id):
+            raise TerminalTransitionConflict("Previous workflow is still stopping")
+        await self._close_pending_a2a_submission_after_stop(project_id)
+        for lookup_name in ("get_active_a2a_task_state", "get_open_a2a_task_state"):
+            lookup = getattr(self.storage, lookup_name, None)
+            if inspect.iscoroutinefunction(lookup) and await lookup(project_id):
+                raise TerminalTransitionConflict("Previous remote task is still active or stopping")
+        if await self.has_pending_a2a_cancellation(project_id):
+            raise TerminalTransitionConflict("Previous remote task cancellation is still pending")
+
+    async def has_pending_a2a_cancellation(self, project_id: str) -> bool:
+        wal = getattr(self, "a2a_cancellation_wal", None)
+        if wal is None:
+            return False
+        for intent in await wal.list_open_intents():
+            if intent.get("project_id") != project_id:
+                continue
+            if not intent.get("node_id") or not intent.get("task_id") or "run_id" not in intent:
+                return True
+            cursor = await self.storage.get_a2a_task_state(
+                project_id=project_id,
+                node_id=intent["node_id"],
+                run_id=intent["run_id"],
+            )
+            if (
+                cursor is not None
+                and cursor.get("status") == "closed"
+                and cursor.get("task_id") == intent["task_id"]
+            ):
+                logger.info(
+                    "[A2A_RECOVER] project_id=%s node_id=%s task_id=%s "
+                    "action=reconcile_cancellation_wal status=cursor_closed",
+                    project_id,
+                    intent["node_id"],
+                    intent["task_id"],
+                )
+                await self._mark_a2a_cancellation_wal_closed(intent)
+                continue
+            return True
+        return False
+
+    async def _close_pending_a2a_submission_after_stop(self, project_id: str) -> bool:
+        run = await self.storage.get_active_run(project_id)
+        run_id = (run or {}).get("run_id")
+        if not run_id:
+            return False
+        cursor = await self.storage.get_open_a2a_task_state(project_id)
+        if (
+            not cursor
+            or cursor.get("run_id") != run_id
+            or cursor.get("status") != "pending_submit"
+            or cursor.get("task_id")
+        ):
+            return False
+        await self.storage.set_run_resume_blocked(run_id, "a2a_submission_outcome_unknown")
+        closed = await self.storage.close_pending_a2a_submission(
+            project_id=project_id,
+            node_id=cursor["node_id"],
+            run_id=run_id,
+            final_status="a2a_submission_outcome_unknown",
+        )
+        if closed:
+            logger.warning(
+                "[A2A_RECOVER] project_id=%s run_id=%s node_id=%s "
+                "action=close_stopped_submission status=outcome_unknown",
+                project_id, run_id, cursor["node_id"],
+            )
+        return closed
 
     async def request_active_a2a_task_cancellation(
         self, project_id: str, *, reason: str
@@ -466,7 +607,14 @@ class Orchestrator:
                     )
             try:
                 intent = await self.storage.persist_a2a_task_cancellation_intent(
-                    **request
+                    project_id=request["project_id"],
+                    run_id=request.get("run_id"),
+                    node_id=request["node_id"],
+                    tenant_id=request["tenant_id"],
+                    server_id=request["server_id"],
+                    task_id=request["task_id"],
+                    context_id=request.get("context_id"),
+                    reason=request["reason"],
                 )
             except asyncio.CancelledError:
                 raise
@@ -574,6 +722,10 @@ class Orchestrator:
                     request["project_id"], request["node_id"], request["task_id"],
                 )
                 return "a2a_task_not_found_during_cancellation"
+            except (TaskNotCancelableError, A2AOutputModeError):
+                return await self._confirmed_terminal_a2a_state(
+                    client, request["server_id"], request["tenant_id"], request["task_id"]
+                )
             except Exception as exc:
                 logger.warning(
                     "[A2A_RECOVER] project_id=%s node_id=%s task_id=%s "
@@ -583,7 +735,7 @@ class Orchestrator:
                 return None
 
             state = (result or {}).get("status", {}).get("state")
-            if not state or state in {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}:
+            if state not in Orchestrator._A2A_TERMINAL_STATES:
                 logger.warning(
                     "[A2A_RECOVER] project_id=%s node_id=%s task_id=%s "
                     "action=cancel_undurable_task status=retry_pending remote_state=%s",
@@ -596,6 +748,33 @@ class Orchestrator:
                 request["project_id"], request["node_id"], request["task_id"], state,
             )
             return state
+
+    async def _confirmed_terminal_a2a_state(
+        self, client, server_id: str, tenant_id: str, task_id: str
+    ) -> str | None:
+        try:
+            snapshot = await client.tasks_get_status(server_id, tenant_id, task_id)
+        except Exception as exc:
+            logger.warning(
+                "[A2A_RECOVER] server_id=%s task_id=%s action=confirm_remote_terminal "
+                "status=retry_pending error=%s",
+                server_id, task_id, exc,
+            )
+            return None
+        state = ((snapshot or {}).get("status") or {}).get("state")
+        if (snapshot or {}).get("id") != task_id or state not in Orchestrator._A2A_TERMINAL_STATES:
+            logger.warning(
+                "[A2A_RECOVER] server_id=%s task_id=%s action=confirm_remote_terminal "
+                "status=retry_pending remote_state=%s",
+                server_id, task_id, state,
+            )
+            return None
+        logger.info(
+            "[A2A_RECOVER] server_id=%s task_id=%s action=confirm_remote_terminal "
+            "status=terminal remote_state=%s",
+            server_id, task_id, state,
+        )
+        return state
 
     async def recover_a2a_cancellation_deliveries(self) -> int:
         """Resume cancellation requests recorded before a process restart."""
@@ -724,6 +903,12 @@ class Orchestrator:
             result = await client.tasks_cancel(server_id, tenant_id, task_id)
         except TaskNotFoundError:
             state = "a2a_task_not_found_during_cancellation"
+        except (TaskNotCancelableError, A2AOutputModeError):
+            state = await self._confirmed_terminal_a2a_state(
+                client, server_id, tenant_id, task_id
+            )
+            if state is None:
+                return False
         except Exception as exc:
             logger.warning(
                 "[A2A_RECOVER] project_id=%s node_id=%s task_id=%s "
@@ -736,7 +921,7 @@ class Orchestrator:
             return False
         else:
             state = (result or {}).get("status", {}).get("state")
-            if not state or state in {"TASK_STATE_SUBMITTED", "TASK_STATE_WORKING"}:
+            if state not in Orchestrator._A2A_TERMINAL_STATES:
                 logger.warning(
                     "[A2A_RECOVER] project_id=%s node_id=%s task_id=%s "
                     "action=cancel_pending_cursor status=retry_pending remote_state=%s",
@@ -879,6 +1064,26 @@ class Orchestrator:
                 # before activation. Continue against the restored Run's state.
                 project_doc = await self.storage.load_project(project_id)
 
+            recover_terminal = getattr(self.storage, "recover_terminal_attempt", None)
+            if inspect.iscoroutinefunction(recover_terminal):
+                try:
+                    receipt = await recover_terminal(project_id)
+                    if receipt:
+                        project_doc = await self.storage.load_project(project_id)
+                        if not receipt.get("already_applied"):
+                            logger.info(
+                                "[FINALIZE] project_id=%s transition_id=%s — pending intent recovered",
+                                project_id,
+                                receipt["transition_id"],
+                            )
+                except Exception as exc:
+                    logger.error(
+                        "[FINALIZE] project_id=%s — pending intent recovery failed: %s",
+                        project_id,
+                        exc,
+                    )
+                    return False
+
             if await self._resume_blocked_for_project(project_id):
                 return False
 
@@ -892,6 +1097,7 @@ class Orchestrator:
                     )
                     return False
 
+            await settle_versions(self.message_store, self.pending_approvals, project_id)
             try:
                 pending = await self.message_store.get_pending_approvals_for_project(project_id, limit=1)
             except Exception as e:
@@ -909,7 +1115,10 @@ class Orchestrator:
                     project_id, project_doc=project_doc
                 ):
                     return True
-                return await self._maybe_resume_interrupted_a2a(project_id)
+                if await self._maybe_resume_interrupted_a2a(project_id):
+                    return True
+                await self._fail_if_workflow_is_gone(project_id)
+                return False
 
             approval_doc = pending[0]
             if (approval_doc.get("data") or {}).get("delegation_gate"):
@@ -963,22 +1172,22 @@ class Orchestrator:
                     project_id, approval_id, gate_node_id, approval_doc.get("status"),
                 )
 
-            # One-shot rehydration marker: tell the spawned FSM which approval
-            # to observe on its first gate hit. Without this, a reject()/approve()
-            # call landing AFTER spawn but BEFORE the FSM reaches the gate flips
-            # status, and request_approval's PENDING/APPROVED-only dedup misses
-            # the just-rejected case → FSM mints a duplicate, user sees a fresh
-            # card, rejected edge isn't walked on the first click. The marker is
-            # popped in _handle_approval_gate; loop-back gate revisits (gate →
-            # rejected edge → upstream phase → gate) see no marker and fall
-            # through to normal request_approval, so dedup on revisits is
-            # unchanged.
+            # Preserve a decision made before the resumed workflow reaches the gate.
+            # Pending-only deduplication would otherwise create another card.
             project["_rehydration_approval_id"] = approval_id
 
             try:
                 workflow_def = await self._load_workflow_definition(project)
+            except WorkflowUnavailableError as e:
+                logger.warning("[REHYDRATE] %s: %s — failing the project", project_id, e)
+                await self._fail_project_on_resume(project_id, run_id, str(e))
+                return False
             except Exception as e:
                 logger.warning("[REHYDRATE] %s: workflow_def load failed: %s", project_id, e)
+                return False
+            node_ids = {n.get("id") for n in (workflow_def or {}).get("nodes", [])}
+            if gate_node_id not in node_ids:
+                await self._fail_at_missing_step(project_id, run_id, project, workflow_def, gate_node_id)
                 return False
 
             async def _run():
@@ -987,7 +1196,9 @@ class Orchestrator:
                         "[REHYDRATE] %s: FSM resumed at gate=%s (approval=%s)",
                         project_id, gate_node_id, approval_id,
                     )
-                    await self.workflow_engine.execute(project_id, workflow_def, start_node_id=gate_node_id)
+                    await self._execute_workflow(
+                        project_id, workflow_def, start_node_id=gate_node_id
+                    )
                 except Exception as e:
                     import traceback
                     logger.error(
@@ -1209,22 +1420,50 @@ class Orchestrator:
             )
         return terminal_status
 
-    async def _fail_project_outcome_unknown(
+    async def _fail_at_missing_step(
+        self, project_id: str, run_id: str | None, project: Dict, workflow_def: dict | None, node_id: str,
+    ) -> None:
+        workflow_def = workflow_def or {}
+        label = workflow_def.get("display_name") or workflow_def.get("name") or project.get("workflow_id")
+        reason = f"Workflow '{label}' no longer has the step '{node_id}' this project stopped at"
+        logger.warning("[REHYDRATE] %s: %s — failing the project", project_id, reason)
+        await self._fail_project_on_resume(project_id, run_id, reason)
+
+    async def _fail_if_workflow_is_gone(self, project_id: str) -> None:
+        """For a project nothing could resume: with no gate, journal or A2A cursor it never
+        loads its workflow above, so one that is gone or never set would leave it unfinished."""
+        run_id = None
+        try:
+            project = self.active_projects.get(project_id) or await self.storage.load_project(project_id)
+            if not project or project.get("status") in ("completed", "failed", "cancelled"):
+                return
+            run_id = ((await self.storage.get_active_run(project_id)) or {}).get("run_id")
+            await self._load_workflow_definition({**project, "project_id": project_id, "run_id": run_id})
+        except WorkflowUnavailableError as e:
+            logger.warning("[REHYDRATE] %s: %s — failing the project", project_id, e)
+            await self._fail_project_on_resume(project_id, run_id, str(e))
+        except Exception as e:
+            logger.warning("[REHYDRATE] %s: workflow_def load failed: %s", project_id, e)
+
+    async def _fail_project_on_resume(
         self,
         project_id: str,
-        run_id: str,
-        attempt: Dict[str, Any],
+        run_id: str | None,
+        reason: str,
         *,
+        task_id: str | None = None,
         emit_event: bool = True,
     ) -> None:
-        """Terminal fail when a side-effecting tool's outcome cannot be determined."""
+        """Fail the project; one already failed gets no second event. When the failed
+        status cannot be stored, block resume on the run instead."""
         if await self.projects._durable_project_status(project_id, "failed"):
             proj = self.active_projects.get(project_id)
             if proj and proj.get("status") != "failed":
                 proj["status"] = "failed"
             logger.info(
-                "[REHYDRATE] project_id=%s project doc already failed — skip outcome_unknown fail",
+                "[REHYDRATE] project_id=%s project doc already failed — skip fail (%s)",
                 project_id,
+                reason,
             )
             await self._maybe_heal_run_when_project_terminal(
                 project_id, run_id=run_id, write_heal=True
@@ -1236,20 +1475,54 @@ class Orchestrator:
                 await self.projects.load_project_to_active(project_id, self.agent_pool)
             except Exception as exc:
                 logger.warning(
-                    "[REHYDRATE] project_id=%s load_project_to_active before outcome_unknown fail: %s",
+                    "[REHYDRATE] project_id=%s load_project_to_active before fail (%s): %s",
                     project_id,
+                    reason,
                     exc,
                 )
+        finish_attempt = getattr(self.storage, "finish_terminal_attempt", None)
+        durable_terminal = bool(run_id and inspect.iscoroutinefunction(finish_attempt))
         try:
-            await self.update_project_status(project_id, "failed")
-            persisted = await self.projects._durable_project_status(project_id, "failed")
+            if durable_terminal:
+                attempt_id = await self.storage.ensure_terminal_attempt(project_id, run_id)
+                proj = self.active_projects.get(project_id) or {}
+                payload: Dict[str, Any] = {"project_id": project_id, "error": reason}
+                if task_id is not None:
+                    payload["task_id"] = task_id
+                receipt = await finish_attempt(
+                    project_id,
+                    run_id,
+                    attempt_id,
+                    "failed",
+                    phase=proj.get("current_phase") or "requirements",
+                    reason=reason,
+                    event_payload=payload,
+                )
+                if receipt.get("current_attempt") is False:
+                    raise TerminalTransitionConflict("Resume failure belongs to an older attempt")
+                persisted = True
+                if proj:
+                    proj["status"] = "failed"
+                if emit_event:
+                    try:
+                        await self.event_emitter.publish_existing(receipt["event"])
+                    except Exception as exc:
+                        logger.warning(
+                            "[REHYDRATE] project_id=%s durable failure event publish failed: %s",
+                            project_id,
+                            exc,
+                        )
+            else:
+                await self.update_project_status(project_id, "failed")
+                persisted = await self.projects._durable_project_status(project_id, "failed")
         except Exception as exc:
             logger.error(
-                "[REHYDRATE] project_id=%s failed to persist outcome_unknown status: %s",
+                "[REHYDRATE] project_id=%s failed to persist failed status (%s): %s",
                 project_id,
+                reason,
                 exc,
             )
-        if not persisted and run_id:
+        if not persisted and run_id and not durable_terminal:
             try:
                 persisted = await self.projects._persist_terminal_status(
                     project_id,
@@ -1258,34 +1531,36 @@ class Orchestrator:
                 )
                 if persisted:
                     logger.warning(
-                        "[REHYDRATE] project_id=%s run_id=%s outcome_unknown persisted via storage fallback",
+                        "[REHYDRATE] project_id=%s run_id=%s failed status (%s) persisted via storage fallback",
                         project_id,
                         run_id,
+                        reason,
                     )
                 else:
                     logger.error(
-                        "[REHYDRATE] project_id=%s run_id=%s outcome_unknown partial persist: "
+                        "[REHYDRATE] project_id=%s run_id=%s partial persist (%s): "
                         "terminal transition failed",
                         project_id,
                         run_id,
+                        reason,
                     )
             except Exception as exc:
                 logger.error(
-                    "[REHYDRATE] project_id=%s storage fallback for outcome_unknown failed: %s",
+                    "[REHYDRATE] project_id=%s storage fallback for failed status (%s) failed: %s",
                     project_id,
+                    reason,
                     exc,
                 )
         if not persisted:
             if run_id:
                 try:
-                    await self.storage.set_run_resume_blocked(
-                        run_id, EXTERNAL_TOOL_OUTCOME_UNKNOWN
-                    )
+                    await self.storage.set_run_resume_blocked(run_id, reason)
                     logger.warning(
-                        "[REHYDRATE] project_id=%s run_id=%s outcome_unknown persist "
-                        "failed — resume blocked on run doc",
+                        "[REHYDRATE] project_id=%s run_id=%s persist failed (%s) — "
+                        "resume blocked on run doc",
                         project_id,
                         run_id,
+                        reason,
                     )
                 except Exception as exc:
                     logger.error(
@@ -1294,14 +1569,17 @@ class Orchestrator:
                         exc,
                     )
             logger.error(
-                "[REHYDRATE] project_id=%s run_id=%s outcome_unknown terminal state not persisted",
+                "[REHYDRATE] project_id=%s run_id=%s terminal state not persisted (%s)",
                 project_id,
                 run_id,
+                reason,
             )
             return
         if run_id:
             try:
-                await self.storage.clear_run_resume_blocked(run_id)
+                await self.storage.clear_run_resume_blocked(
+                    run_id, preserve_a2a_unknown=True
+                )
             except Exception as exc:
                 logger.warning(
                     "[REHYDRATE] project_id=%s clear resume_blocked err=%s",
@@ -1311,36 +1589,43 @@ class Orchestrator:
         await self._maybe_heal_run_when_project_terminal(
             project_id, run_id=run_id, write_heal=True
         )
-        if self.message_store is not None and persisted:
+        # A gate parked on this run can never be resolved now; left pending, its card
+        # keeps offering Approve, which only answers 409.
+        self.approvals.clear_project_approvals(project_id)
+        if self.message_store is not None:
+            try:
+                await self.message_store.cancel_pending_approvals_for_project(project_id)
+            except Exception as exc:
+                logger.warning(
+                    "[REHYDRATE] project_id=%s cancel pending approvals err=%s",
+                    project_id,
+                    exc,
+                )
             try:
                 await self.message_store.append_system_message(
                     project_id,
                     "error",
-                    EXTERNAL_TOOL_OUTCOME_UNKNOWN,
+                    reason,
                     run_id=run_id,
                 )
             except Exception as exc:
                 logger.warning(
-                    "[REHYDRATE] project_id=%s append outcome_unknown chat message err=%s",
+                    "[REHYDRATE] project_id=%s append failure chat message err=%s",
                     project_id,
                     exc,
                 )
-        if not emit_event:
+        if not emit_event or durable_terminal:
             return
+        payload: Dict[str, Any] = {"project_id": project_id, "error": reason}
+        if task_id is not None:
+            payload["task_id"] = task_id
         try:
-            await self.event_emitter.emit(
-                EventSchema.PROJECT_FAILED,
-                run_id,
-                {
-                    "project_id": project_id,
-                    "error": EXTERNAL_TOOL_OUTCOME_UNKNOWN,
-                    "task_id": attempt.get("task_id"),
-                },
-            )
+            await self.event_emitter.emit(EventSchema.PROJECT_FAILED, run_id, payload)
         except Exception as exc:
             logger.warning(
-                "[REHYDRATE] project_id=%s emit project_failed outcome_unknown failed: %s",
+                "[REHYDRATE] project_id=%s emit project_failed (%s) failed: %s",
                 project_id,
+                reason,
                 exc,
             )
 
@@ -1351,10 +1636,12 @@ class Orchestrator:
 
         Called under the project lock from ensure_workflow_running when no
         gate is parked. A hanging ask_human call parks the project (its human
-        answer is the continuation signal); any other hanging call is treated
-        as outcome_unknown and fails the project without resume. Closed pairs
-        respawn the FSM at the interrupted node with a resume marker the phase
-        adopts. Anything unmappable degrades to doing nothing.
+        answer is the continuation signal); any other hanging call is closed
+        as outcome_unknown and the attempt continues with it, so the agent
+        decides whether to repeat it (ADR-0024). The FSM respawns at the
+        interrupted node with a resume marker the phase adopts, unless this is
+        the attempt's second runtime loss in a row: that fails the project.
+        Anything unmappable degrades to doing nothing.
         """
         try:
             run = await self.storage.get_active_run(project_id)
@@ -1429,8 +1716,8 @@ class Orchestrator:
 
             # Any OTHER hanging call is an ordinary tool the process died inside
             # of (hard-kill between the pre-execution journal write and the
-            # result). Close with outcome_unknown and fail the project — do not
-            # resume, to avoid replaying side-effecting MCP writes.
+            # result). Its write may have landed: it is closed as outcome_unknown
+            # and never re-run here.
             if not await self._recover_hanging_tool_calls(
                 project_id,
                 run_id,
@@ -1439,29 +1726,13 @@ class Orchestrator:
             ):
                 return False
             logger.warning(
-                "[REHYDRATE] %s: recovered %d interrupted tool call(s) %s (task %s) — "
-                "outcome unknown, not resuming to avoid duplicate side effects",
+                "[REHYDRATE] %s: closed %d interrupted tool call(s) %s (task %s) as "
+                "outcome unknown — continuing the attempt",
                 project_id,
                 len(attempt["hanging"]),
                 hanging_names,
                 attempt["task_id"],
             )
-            await self._fail_project_outcome_unknown(project_id, run_id, attempt)
-            return False
-
-        # Journal marker survives even when terminal persist failed on a prior
-        # GET — without this guard a second request sees hanging=[] and resumes.
-        if attempt_has_outcome_unknown(attempt):
-            logger.warning(
-                "[REHYDRATE] %s: attempt %s has outcome_unknown closed tool(s) — "
-                "not resuming to avoid duplicate side effects",
-                project_id,
-                attempt["task_id"],
-            )
-            await self._fail_project_outcome_unknown(
-                project_id, run_id, attempt, emit_event=False
-            )
-            return False
 
         node_id = attempt.get("workflow_node_id")
         if not node_id:
@@ -1497,14 +1768,38 @@ class Orchestrator:
 
         try:
             workflow_def = await self._load_workflow_definition(project)
+        except WorkflowUnavailableError as e:
+            logger.warning("[REHYDRATE] %s: %s — failing the project", project_id, e)
+            await self._fail_project_on_resume(project_id, run_id, str(e))
+            return False
         except Exception as e:
             logger.warning("[REHYDRATE] %s: workflow_def load failed: %s", project_id, e)
             return False
         node_ids = {n.get("id") for n in (workflow_def or {}).get("nodes", [])}
         if node_id not in node_ids:
+            await self._fail_at_missing_step(project_id, run_id, project, workflow_def, node_id)
+            return False
+
+        try:
+            loss = await self._record_continuation(project_id, run, attempt, project)
+        except Exception as e:
             logger.warning(
-                "[REHYDRATE] %s: node %s not in workflow — not resuming",
-                project_id, node_id,
+                "[REHYDRATE] project_id=%s run_id=%s task=%s — continuation not recorded, "
+                "not continuing: %s",
+                project_id, run_id, attempt["task_id"], e,
+            )
+            return False
+        if loss and loss["count"] >= RUNTIME_LOSSES_BEFORE_STOP:
+            logger.warning(
+                "[REHYDRATE] project_id=%s run_id=%s node=%s task=%s count=%d cause=%s "
+                "hanging=%s — runtime lost again at the same attempt with no tool finished "
+                "since; failing instead of continuing",
+                project_id, run_id, node_id, attempt["task_id"], loss["count"],
+                loss["cause"],
+                [((p.get("call") or {}).get("data") or {}).get("name") for p in attempt["hanging"]],
+            )
+            await self._fail_project_on_resume(
+                project_id, run_id, REPEATED_RUNTIME_LOSS, task_id=attempt["task_id"]
             )
             return False
 
@@ -1520,7 +1815,9 @@ class Orchestrator:
                     "[REHYDRATE] %s: FSM resumed mid-phase at node=%s (task=%s, %d closed pairs)",
                     project_id, node_id, attempt["task_id"], len(attempt["pairs"]),
                 )
-                await self.workflow_engine.execute(project_id, workflow_def, start_node_id=node_id)
+                await self._execute_workflow(
+                    project_id, workflow_def, start_node_id=node_id
+                )
             except Exception as e:
                 import traceback
                 logger.error(
@@ -1532,6 +1829,34 @@ class Orchestrator:
         task = create_task_with_context(_run())
         self.register_workflow_task(project_id, task)
         return True
+
+    async def _record_continuation(
+        self,
+        project_id: str,
+        run: Dict[str, Any],
+        attempt: Dict[str, Any],
+        project: Dict[str, Any],
+    ) -> Dict[str, Any] | None:
+        """Stamp the run with this boot and, if its runtime was lost, count the loss.
+
+        Only a project still marked running lost its runtime: a revert hands
+        the attempt back as initialized, and that continuation is not counted;
+        it drops the old loss record instead, which points into the journal the
+        revert renumbered. Returns the new loss record, None when nothing was counted.
+        """
+        updates: Dict[str, Any] = {"backend_boot_id": get_backend_boot_id()}
+        if project.get("status") == "running":
+            updates["runtime_loss"] = await next_runtime_loss(
+                self.message_store,
+                project_id,
+                run,
+                attempt,
+                cause=classify_recovery_cause(run.get("backend_boot_id")),
+            )
+        else:
+            updates["runtime_loss"] = None
+        await self.storage.update_run(run["run_id"], updates)
+        return updates.get("runtime_loss")
 
     async def _maybe_create_gate_for_completed_phase(
         self, project_id: str, run_id: str, completed_task_ids: set
@@ -1568,8 +1893,15 @@ class Orchestrator:
 
         try:
             workflow_def = await self._load_workflow_definition(project)
+        except WorkflowUnavailableError as e:
+            logger.warning("[REHYDRATE] %s: %s — failing the project", project_id, e)
+            await self._fail_project_on_resume(project_id, run_id, str(e))
+            return False
         except Exception as e:
             logger.warning("[REHYDRATE] %s: workflow_def load failed: %s", project_id, e)
+            return False
+        if phase_node_id not in {n.get("id") for n in workflow_def.get("nodes", [])}:
+            await self._fail_at_missing_step(project_id, run_id, project, workflow_def, phase_node_id)
             return False
 
         # completed_attempts holds gated-phase and map ids, but the workflow may
@@ -1590,10 +1922,8 @@ class Orchestrator:
         if not gate_node_id:
             return False
 
-        # Don't re-create a gate that already exists in ANY state. request_approval
-        # only dedups PENDING/APPROVED via its in-memory map (empty after a restart)
-        # and its DB check is pending-only, so an already-approved/rejected gate
-        # would otherwise be duplicated here.
+        answered_gates = (nodes_downstream(workflow_def, phase_node_id)
+                          if completed_node.get("type") == "map" else {gate_node_id})
         try:
             approvals = await self.message_store.get_messages(
                 project_id, run_id=run_id, only_types=["approval"],
@@ -1602,9 +1932,14 @@ class Orchestrator:
             logger.warning("[REHYDRATE] %s: approval lookup failed: %s", project_id, e)
             return False
         if any(
-            (a.get("data") or {}).get("gate_node_id") == gate_node_id
+            (a.get("data") or {}).get("gate_node_id") in answered_gates
             for a in (approvals or [])
         ):
+            logger.info(
+                "[REHYDRATE] %s: node %s completed but a gate after it already has an "
+                "approval — not re-entering at %s",
+                project_id, phase_node_id, gate_node_id,
+            )
             return False
 
         # Continued gate/journal writes must land in this run, not a fresh one
@@ -1624,7 +1959,7 @@ class Orchestrator:
                     "re-entering at %s",
                     project_id, phase_node_id, gate_node_id,
                 )
-                await self.workflow_engine.execute(
+                await self._execute_workflow(
                     project_id, workflow_def, start_node_id=gate_node_id
                 )
             except Exception as e:
@@ -1698,15 +2033,16 @@ class Orchestrator:
 
         try:
             workflow_def = await self._load_workflow_definition(project)
+        except WorkflowUnavailableError as e:
+            logger.warning("[A2A_RECOVER] %s: %s — failing the project", project_id, e)
+            await self._fail_project_on_resume(project_id, run_id, str(e))
+            return False
         except Exception as e:
             logger.warning("[A2A_RECOVER] %s: workflow_def load failed: %s", project_id, e)
             return False
         node_ids = {n.get("id") for n in (workflow_def or {}).get("nodes", [])}
         if node_id not in node_ids:
-            logger.warning(
-                "[A2A_RECOVER] %s: a2a node %s not in workflow — not resuming",
-                project_id, node_id,
-            )
+            await self._fail_at_missing_step(project_id, run_id, project, workflow_def, node_id)
             return False
         
         # One-shot marker: _run_a2a_agent_node pops this on its first hit. Shape
@@ -1765,7 +2101,9 @@ class Orchestrator:
                     project_id, node_id,
                     f"task={task_id}" if task_id else f"message_id={message_id}",
                 )
-                await self.workflow_engine.execute(project_id, workflow_def, start_node_id=node_id)
+                await self._execute_workflow(
+                    project_id, workflow_def, start_node_id=node_id
+                )
             except Exception as e:
                 import traceback
                 logger.error(
@@ -1862,6 +2200,14 @@ class Orchestrator:
         )
         return summary
 
+    @route_project_workflow
+    async def _execute_workflow(
+        self, project_id: str, workflow_def: Dict, *, start_node_id: Optional[str] = None
+    ):
+        kwargs = {"start_node_id": start_node_id} if start_node_id is not None else {}
+        return await self.workflow_engine.execute(project_id, workflow_def, **kwargs)
+
+    @route_project_workflow
     async def run_workflow(self, project_id: str):
         """Execute complete workflow for a project."""
         project = self.active_projects.get(project_id)
@@ -1874,55 +2220,73 @@ class Orchestrator:
                 "error": "Project cannot start: container not ready"
             })
             return {"status": "failed", "reason": "container_not_ready"}
-        
-        shared_context = project["shared_context"]
+        attempt_token = None
+        ensure_attempt = getattr(self.storage, "ensure_terminal_attempt", None)
+        if inspect.iscoroutinefunction(ensure_attempt):
+            run_id = project.get("run_id")
+            if not run_id:
+                raise ValueError(f"Project {project_id} has no active run")
+            attempt_id = await ensure_attempt(project_id, run_id)
+            attempt_token = bind_attempt(
+                TerminalAttemptRef(project_id, run_id, attempt_id)
+            )
+        try:
+            shared_context = project["shared_context"]
 
-        async with run_trace_scope(
-            self.storage, self.tracer, project_id, project.get("run_id")
-        ):
-            with self.tracer.start_span(
-                "project.execution",
-                attributes={
-                    "project.id": project_id,
-                    "user.prompt": project.get("user_prompt", ""),
-                    "project.title": project.get("title", ""),
-                    "approval.mode": project.get("approval_mode", "human"),
-                }
-            ) as root_span:
-                try:
-                    if root_span:
-                        project["root_span"] = root_span
-                except Exception as e:
-                    self.tracer.set_error(root_span, e)
-                    raise
+            async with project_sandbox_work(self, project_id), run_trace_scope(
+                self.storage, self.tracer, project_id, project.get("run_id")
+            ):
+                with self.tracer.start_span(
+                    "project.execution",
+                    attributes={
+                        "project.id": project_id,
+                        "user.prompt": project.get("user_prompt", ""),
+                        "project.title": project.get("title", ""),
+                        "approval.mode": project.get("approval_mode", "human"),
+                    }
+                ) as root_span:
+                    try:
+                        if root_span:
+                            project["root_span"] = root_span
+                    except Exception as e:
+                        self.tracer.set_error(root_span, e)
+                        raise
 
-                # Create initial snapshots
-                await self._create_initial_snapshots(project_id, project, shared_context)
-
-                # Load workflow definition from MongoDB (or fallback)
-                workflow_def = await self._load_workflow_definition(project)
-
-                # Execute DAG via workflow engine
-                result = await self.workflow_engine.execute(project_id, workflow_def)
-
-                if result and result.get("status") == "completed":
-                    self.tracer.set_success(root_span)
-                return result
+                    await self._create_initial_snapshots(project_id, project, shared_context)
+                    workflow_def = await self._load_workflow_definition(project)
+                    result = await self._execute_workflow(project_id, workflow_def)
+                    if result and result.get("status") == "completed":
+                        self.tracer.set_success(root_span)
+                    return result
+        finally:
+            if attempt_token is not None:
+                reset_attempt(attempt_token)
     
     async def _create_initial_snapshots(self, project_id: str, project: Dict, shared_context):
         """Create initial snapshots for a new workflow run."""
         user_prompt = project.get("user_prompt", "")
+        run_id = project.get("run_id")
         if user_prompt:
             # NOTE: Initial user message is written by SharedContext.initialize()
             # Do NOT call add_conversation_message here - that would be a duplicate write
             try:
-                existing_user_snap = await self.storage.get_latest_user_snapshot(project_id)
-                if not existing_user_snap:
-                    idx = await self.message_store.get_latest_sequence(project_id) if self.message_store else 0
-                    await self.snapshot_manager.create_snapshot(
-                        project_id, shared_context, snap_type="user_message",
-                        label="User message", phase="initialization",
-                        meta={"tags": ["user_action", "user_message"], "conversation_index": idx, "input_prefill": user_prompt},
+                if not await self.storage.has_first_prompt_checkpoint(project_id, run_id):
+                    prompts = (
+                        await self.message_store.get_messages(
+                            project_id, run_id=run_id, only_types=["user"], limit=1
+                        )
+                        if self.message_store
+                        else []
+                    )
+                    await self.snapshot_manager.checkpoint_action(
+                        project_id,
+                        run_id=run_id,
+                        action="first_prompt",
+                        label="User message",
+                        phase="initialization",
+                        input_prefill=user_prompt,
+                        shared_context=shared_context,
+                        message=prompts[0] if prompts else None,
                     )
             except Exception as e:
                 logger.error("[INIT] user_message snapshot creation failed: %s", str(e))
@@ -1969,86 +2333,40 @@ class Orchestrator:
         return None
 
     async def _load_workflow_definition(self, project: Dict) -> dict:
-        """Load workflow definition from MongoDB, seed if empty, or use fallback."""
+        """Raises WorkflowUnavailableError for a project without a workflow or whose
+        workflow was deleted."""
+        if referenced_configuration_id(project):
+            log_configuration_source(project.get("project_id"), "project")
+            document = await require_project_configuration(self.storage, project)
+            workflow = document.get("workflow")
+            if not isinstance(workflow, dict):
+                raise ProjectConfigurationMissingError(
+                    f"Project '{project.get('project_id')}' configuration has no workflow"
+                )
+            return workflow
+
+        def library_workflow(workflow: dict) -> dict:
+            log_configuration_source(project.get("project_id"), "library")
+            return workflow
+
         cached = project.get("_checkpoint_binding")
         if cached and cached.get("run_id") == project.get("run_id"):
-            return cached["workflow_def"]
+            return library_workflow(cached["workflow_def"])
         run = await self.storage.get_active_run(project["project_id"]) if project.get("project_id") else None
         if run and run.get("restored_from") and run.get("run_id") == project.get("run_id"):
             from storage.checkpoint_store import CheckpointStore
             binding = await CheckpointStore(self.storage, self.message_store).get_binding(project["run_id"])
             if binding:
                 project["_checkpoint_binding"] = binding
-                return binding["workflow_def"]
-        workflow_id = project.get("workflow_id", "default_build")
-        try:
-            wf = await self._resolve_workflow_for_project(project, workflow_id)
-            if wf:
-                return wf
-            # Try seeding from JSON on first access
-            await seed_workflows(self.storage)
-            wf = await self._resolve_workflow_for_project(project, workflow_id)
-            if wf:
-                return wf
-        except Exception as e:
-            logger.warning("[WORKFLOW] Failed to load workflow '%s' from DB: %s", workflow_id, e)
-        
-        logger.info("[WORKFLOW] Using hardcoded fallback for '%s'", workflow_id)
-        return self._get_fallback_build_workflow()
+                return library_workflow(binding["workflow_def"])
+        workflow_id = project.get("workflow_id")
+        if not workflow_id:
+            raise WorkflowUnavailableError(f"Project '{project.get('project_id')}' has no workflow")
+        wf = await self._resolve_workflow_for_project(project, workflow_id)
+        if not wf:
+            raise WorkflowUnavailableError(f"Workflow '{workflow_id}' no longer exists")
+        return library_workflow(wf)
 
-    @staticmethod
-    def _get_fallback_build_workflow() -> dict:
-        """Hardcoded fallback — identical to the default_build seed."""
-        return {
-            "_id": "default_build",
-            "name": "Build Workflow (fallback)",
-            "nodes": [
-                {"id": "start", "type": "start"},
-                {"id": "req_gather", "type": "phase", "task_type": "requirements_gathering", "description": "Gather project requirements from user", "agent_selection": "auction", "phase_label": "requirements"},
-                {"id": "human_expert", "type": "phase", "task_type": "answer_questions", "description": "Answer requirements questions automatically", "agent_selection": "direct", "agent_type": "human_expert", "phase_label": "requirements"},
-                {"id": "req_finalizer", "type": "phase", "task_type": "finalize_requirements", "description": "Create final requirements document", "agent_selection": "direct", "agent_type": "requirements_finalizer", "phase_label": "requirements"},
-                {"id": "gate_req", "type": "approval_gate", "label": "Review requirements"},
-                {"id": "planning", "type": "phase", "task_type": "planning", "description": "Create hierarchical task breakdown", "agent_selection": "auction", "phase_label": "planning"},
-                {"id": "gate_plan", "type": "approval_gate", "label": "Review plan", "interaction_schema": {"type": "plan_review", "version": 1, "decision_field": "decision", "fields": [{"name": "remove_task_ids", "type": "task_multi_select", "label": "Tasks to remove", "source": "context_snapshot.plan.tasks"}, {"name": "feedback_text", "type": "textarea", "label": "Requested changes"}]}},
-                {"id": "execution", "type": "execution", "phase_label": "execution"},
-                {"id": "gate_output", "type": "approval_gate", "label": "Review output"},
-                {"id": "end", "type": "end"},
-            ],
-            "edges": [
-                {"from": "start", "to": "req_gather"},
-                {"from": "req_gather", "to": "human_expert"},
-                {"from": "human_expert", "to": "req_finalizer"},
-                {"from": "req_finalizer", "to": "gate_req"},
-                {"from": "gate_req", "to": "planning", "condition": "approved"},
-                {"from": "gate_req", "to": "req_gather", "condition": "rejected"},
-                {"from": "planning", "to": "gate_plan"},
-                {"from": "gate_plan", "to": "execution", "condition": "approved"},
-                {"from": "execution", "to": "gate_output"},
-                {"from": "gate_output", "to": "end", "condition": "approved"},
-            ],
-            "is_default": True,
-        }
-
-    async def _sync_container_to_repo(self, project_id: str):
-        """Sync container worktree back to host repo."""
-        try:
-            if self.container_manager:
-                with self.tracer.start_span("container.apply_environment", attributes={"project.id": project_id}) as span:
-                    try:
-                        res = await self.container_manager.apply_environment(project_id)
-                        logger.info(f"[SYNC] apply_environment for {project_id}: {res}")
-                        
-                        # Also run checkout to ensure host repo has latest from container-use branch
-                        checkout_res = await self.container_manager.checkout_environment(project_id)
-                        logger.info(f"[SYNC] checkout_environment for {project_id}: {checkout_res}")
-                        
-                        self.tracer.set_success(span)
-                    except Exception as e:
-                        logger.warning(f"[SYNC] apply_environment failed: {e}")
-                        self.tracer.set_error(span, e)
-        except Exception as e:
-            logger.warning(f"[SYNC] _sync_container_to_repo failed: {e}")
-    
     async def _prepare_final_artifacts(self, project_id: str, project: Dict, shared_context) -> List[Dict]:
         """Prepare and dedupe final artifacts."""
         try:
@@ -2078,10 +2396,8 @@ class Orchestrator:
             
             deduped = list(latest_by_path.values())
             
-            # ALWAYS harvest from repo - it's the source of truth for current file state
-            # After refinement, shared_context.artifacts may be stale while container has updated files
             if self.container_manager:
-                deduped = await self._harvest_from_repo(project_id, deduped)
+                deduped = await self._merge_sandbox_files(project_id, deduped)
             
             return deduped[:50]
         except Exception:
@@ -2092,127 +2408,32 @@ class Orchestrator:
                     pass
             return []
     
-    async def _harvest_from_repo(self, project_id: str, deduped: List[Dict]) -> List[Dict]:
-        """Harvest artifacts directly from container (source of truth).
-        
-        We read from container instead of host repo because:
-        - Host repo may have git merge conflicts (our snapshots vs container-use branch)
-        - Container always has the latest file state
-        """
-        try:
-            # First try to read directly from container (preferred - no conflict issues)
-            container_arts = await self._harvest_from_container(project_id)
-            if container_arts:
-                # Merge container files with existing artifacts, preferring container
-                merged = {a.get("path"): a for a in deduped}
-                for ca in container_arts:
-                    pth = ca.get("path")
-                    if pth:
-                        merged[pth] = ca  # Container is source of truth
-                return list(merged.values())
-        except Exception:
-            pass
-        
-        # Fallback to host repo if container unavailable
-        # Read from container-use branch (source of truth), not main
-        try:
-            status = await self.container_manager.get_container_status(project_id)
-            repo_path = status.get("repo_path")
-            logger.info(f"[HARVEST] get_container_status returned repo_path={repo_path}")
-        except Exception as e:
-            logger.warning(f"[HARVEST] get_container_status failed: {e}")
+    async def _merge_sandbox_files(self, project_id: str, deduped: List[Dict]) -> List[Dict]:
+        container_arts = await self._harvest_from_container(project_id)
+        if not container_arts:
+            logger.info(
+                "[HARVEST] project_id=%s — the sandbox returned no files; keeping the %d stored files",
+                project_id, len(deduped),
+            )
             return deduped
-        
-        if not repo_path:
-            logger.warning(f"[HARVEST] No repo_path for {project_id}")
-            return deduped
-        
-        try:
-            import subprocess
-            base = Path(repo_path)
-            
-            # Find and checkout the container-use branch (has latest files)
-            if base.exists() and (base / ".git").exists():
-                # List container-use branches
-                result = subprocess.run(
-                    ["git", "branch", "-a", "--list", "*container-use/*"],
-                    cwd=str(base), capture_output=True, text=True
-                )
-                cu_branches = [b.strip().lstrip("* ") for b in result.stdout.strip().splitlines() if b.strip()]
-                logger.info(f"[HARVEST] Found container-use branches: {cu_branches}")
-                
-                if cu_branches:
-                    # Checkout the latest container-use branch to read files
-                    latest_branch = cu_branches[-1]
-                    checkout_result = subprocess.run(["git", "checkout", latest_branch], cwd=str(base), capture_output=True, text=True)
-                    logger.info(f"[HARVEST] Checkout {latest_branch}: exit={checkout_result.returncode}")
-            
-            from config.artifacts import should_include_file, has_conflict_markers, MAX_FILES_HARD_LIMIT
-            
-            host_arts = []
-            if base.exists():
-                for p in base.rglob("*"):
-                    try:
-                        if p.is_file():
-                            rel = str(p.relative_to(base)).replace("\\", "/")
-                            if not should_include_file(rel):
-                                continue
-                            try:
-                                txt = p.read_text(encoding="utf-8", errors="replace")
-                            except Exception:
-                                txt = p.read_text(errors="replace")
-                            # Log what we found
-                            if rel == "index.html":
-                                preview = txt[:100].replace('\n', ' ')
-                                logger.info(f"[HARVEST] Read index.html: {preview}...")
-                            if has_conflict_markers(txt):
-                                continue
-                            host_arts.append({"type": "code_file", "path": rel, "content": txt, "metadata": {"source": "repo"}})
-                            if len(host_arts) >= MAX_FILES_HARD_LIMIT:
-                                break
-                    except Exception:
-                        continue
-            
-            # Merge - repo is SOURCE OF TRUTH, always prefer repo content
-            merged = {a.get("path"): a for a in deduped}
-            for ha in host_arts:
-                pth = ha.get("path")
-                if not pth:
-                    continue
-                # Always prefer repo content (it has the latest from container-use branch)
-                if ha.get("content"):
-                    merged[pth] = ha
-            logger.info(f"[HARVEST] Final artifact count: {len(merged)}")
-            return list(merged.values())
-        except Exception:
-            return deduped
-    
+        merged = {a.get("path"): a for a in deduped}
+        for ca in container_arts:
+            pth = ca.get("path")
+            if pth:
+                merged[pth] = ca
+        return list(merged.values())
+
     async def _harvest_from_container(self, project_id: str) -> List[Dict]:
         """Read files directly from container filesystem."""
         try:
-            # List files in container workdir
-            files_result = await self.container_manager.list_files_in_container(project_id, ".")
-            if not files_result:
-                return []
-            
+            from sandbox.file_collection import iter_artifact_paths
+
             exts = (".py", ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".md", ".json", ".txt")
             container_arts = []
-            
-            for f in files_result:
-                # f might be a string path or a dict with path info
-                path = f if isinstance(f, str) else f.get("path", f.get("name", ""))
-                if not path:
+            unreadable = []
+            async for path in iter_artifact_paths(self.container_manager, project_id):
+                if Path(path).suffix.lower() not in exts:
                     continue
-                
-                # Skip hidden dirs and common non-source dirs
-                if path.startswith(".git/") or "/node_modules/" in path or path.startswith("node_modules/"):
-                    continue
-                
-                # Check extension
-                ext = Path(path).suffix.lower()
-                if ext not in exts:
-                    continue
-                
                 # Read file content from container
                 try:
                     content = await self.container_manager.read_file_from_container(project_id, path)
@@ -2226,10 +2447,18 @@ class Orchestrator:
                         if len(container_arts) >= 50:
                             break
                 except Exception:
-                    continue
+                    unreadable.append(path)
             
+            if unreadable:
+                logger.warning(
+                    "[HARVEST] project_id=%s — %d sandbox files could not be read and are left out: %s",
+                    project_id, len(unreadable), unreadable[:5],
+                )
             return container_arts
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[HARVEST] project_id=%s — listing the sandbox failed: %s", project_id, exc
+            )
             return []
     
     # === Approval Delegates ===
@@ -2238,7 +2467,7 @@ class Orchestrator:
         approval_id: str,
         feedback: Optional[str] = None,
         interaction_response: Optional[Dict] = None,
-        expected_data: Optional[Dict] = None,
+        **cas_guard,
     ) -> bool:
         """Approve a pending gate.
 
@@ -2247,34 +2476,30 @@ class Orchestrator:
         approval status flips and follows the edge defined in the workflow
         definition. No Python-side dispatch table runs here.
         """
-        project_id = None
-        approval = self.approvals.get_pending(approval_id)
-        if approval:
-            project_id = approval.get("project_id")
-
-        project_state = self.active_projects.get(project_id) if project_id else None
-
-        return await self.approvals.approve(
-            approval_id,
-            feedback,
-            project_state,
-            interaction_response,
-            expected_data,
-        )
+        async with decision_sandbox_work(self, approval_id) as project_state:
+            return await self.approvals.approve(
+                approval_id,
+                feedback,
+                project_state,
+                interaction_response,
+                **cas_guard,
+            )
 
     async def reject(
         self,
         approval_id: str,
         reason: str,
         interaction_response: Optional[Dict] = None,
-        expected_data: Optional[Dict] = None,
+        **cas_guard,
     ) -> bool:
-        return await self.approvals.reject(
-            approval_id,
-            reason,
-            interaction_response,
-            expected_data,
-        )
+        async with decision_sandbox_work(self, approval_id) as project_state:
+            return await self.approvals.reject(
+                approval_id,
+                reason,
+                interaction_response,
+                project_state,
+                **cas_guard,
+            )
 
     def update_approval_activity(self, approval_id: str):
         self.approvals.update_approval_activity(approval_id)
@@ -2470,7 +2695,7 @@ class Orchestrator:
     async def _execute_deploy(self, project_id: str, proj: Dict, approval: Dict):
         """Execute deploy after deploy approval. Idempotent per approval_id to avoid double execution."""
         # A standalone approval executor does not pass through WorkflowEngine.
-        async with run_trace_scope(
+        async with project_sandbox_work(self, project_id), run_trace_scope(
             self.storage, self.tracer, project_id, proj.get("run_id")
         ):
             return await self._execute_deploy_in_run(project_id, proj, approval)
@@ -2634,7 +2859,7 @@ class Orchestrator:
     
     async def revert_project(self, project_id: str, target: Dict[str, Any], resume: bool = False) -> Dict[str, Any]:
         lock = self.projects.get_lock(project_id)
-        async with lock:
+        async with project_sandbox_work(self, project_id), lock:
             from storage.checkpoint_restore_store import CheckpointRestoreStore
             await CheckpointRestoreStore(self.storage).assert_mutation_allowed(project_id)
             proj = self.active_projects.get(project_id)
@@ -2644,7 +2869,7 @@ class Orchestrator:
             result = await self.reverts.revert_project(
                 project_id, target, proj,
                 reinstate_runtime_fn=lambda pid, sc: self._reinstate_runtime(pid, sc),
-                cancel_project_fn=self._cancel_project_holding_lock,
+                cancel_project_fn=self._stop_for_revert_holding_lock,
                 approval_manager=self.approvals,
                 wait_for_task_completion_fn=self.projects.wait_for_task_completion,
             )
@@ -2659,7 +2884,7 @@ class Orchestrator:
     async def revert_to_message_sequence(self, project_id: str, target_sequence: int) -> Dict[str, Any]:
         """PRIMARY: Revert to a specific message sequence using unified message system."""
         lock = self.projects.get_lock(project_id)
-        async with lock:
+        async with project_sandbox_work(self, project_id), lock:
             from storage.checkpoint_restore_store import CheckpointRestoreStore
             await CheckpointRestoreStore(self.storage).assert_mutation_allowed(project_id)
             proj = self.active_projects.get(project_id)
@@ -2668,7 +2893,7 @@ class Orchestrator:
 
             result = await self.reverts.revert_to_message_sequence(
                 project_id, target_sequence, proj,
-                cancel_project_fn=self._cancel_project_holding_lock,
+                cancel_project_fn=self._stop_for_revert_holding_lock,
                 approval_manager=self.approvals,
                 reinstate_runtime_fn=lambda pid, sc: self._reinstate_runtime(pid, sc),
                 wait_for_task_completion_fn=self.projects.wait_for_task_completion,
@@ -2677,9 +2902,11 @@ class Orchestrator:
         await self.ensure_workflow_running(project_id)
         return result
 
-    async def revert_to_latest_user_message(self, project_id: str) -> Dict[str, Any]:
+    async def revert_to_latest_user_message(
+        self, project_id: str, before_sequence: Optional[int] = None
+    ) -> Dict[str, Any]:
         lock = self.projects.get_lock(project_id)
-        async with lock:
+        async with project_sandbox_work(self, project_id), lock:
             from storage.checkpoint_restore_store import CheckpointRestoreStore
             await CheckpointRestoreStore(self.storage).assert_mutation_allowed(project_id)
             proj = self.active_projects.get(project_id)
@@ -2689,9 +2916,10 @@ class Orchestrator:
             result = await self.reverts.revert_to_latest_user_message(
                 project_id, proj,
                 reinstate_runtime_fn=lambda pid, sc: self._reinstate_runtime(pid, sc),
-                cancel_project_fn=self._cancel_project_holding_lock,
+                cancel_project_fn=self._stop_for_revert_holding_lock,
                 approval_manager=self.approvals,
                 wait_for_task_completion_fn=self.projects.wait_for_task_completion,
+                before_sequence=before_sequence,
             )
 
         await self.ensure_workflow_running(project_id)

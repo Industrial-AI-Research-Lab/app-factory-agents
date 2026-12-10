@@ -38,6 +38,32 @@ WORKER_RESTART_SMOKE_ERROR = (
     "Smoke test was lost after worker restart; the image may still exist on the host — "
     "re-run analyze and build."
 )
+MCP_PACKAGE_DELETE_LEASE_CONFLICT_DETAIL = (
+    "This MCP package is reserved for deletion; retry after deletion finishes or fails"
+)
+MCP_PACKAGE_UPLOAD_REPLACED_CONFLICT_DETAIL = (
+    "Package was replaced by a newer upload; retry with the current package upload"
+)
+
+
+def package_held_by_delete_lease(meta: dict | None) -> bool:
+    return bool(str((meta or {}).get(MCP_PACKAGE_DELETE_RESERVATION_FIELD) or "").strip())
+
+
+def detail_after_build_gate_refusal(
+    meta: dict | None,
+    *,
+    build_in_progress_detail: str,
+    expected_upload_id: str | None = None,
+) -> str:
+    if package_held_by_delete_lease(meta):
+        return MCP_PACKAGE_DELETE_LEASE_CONFLICT_DETAIL
+    if expected_upload_id is not None:
+        held_uid = str((meta or {}).get("upload_id") or "").strip()
+        expected = str(expected_upload_id or "").strip()
+        if expected and held_uid != expected:
+            return MCP_PACKAGE_UPLOAD_REPLACED_CONFLICT_DETAIL
+    return build_in_progress_detail
 
 
 def _utc_now_iso() -> str:
@@ -135,16 +161,30 @@ async def delete_package_doc(storage: Any, tenant_id: str, server_id: str) -> bo
     return await delete_package(storage, tenant_id, server_id)
 
 
-async def save_package_doc(
+async def delete_package_doc_if_reservation(
     storage: Any,
+    tenant_id: str,
+    server_id: str,
+    *,
+    reservation_id: str,
+) -> bool:
+    from storage.mcp_wizard_storage import delete_package_if_reservation
+
+    return await delete_package_if_reservation(
+        storage,
+        tenant_id,
+        server_id,
+        reservation_id=reservation_id,
+    )
+
+
+def _package_doc_payload(
     tenant_id: str,
     server_id: str,
     pkg_meta: dict,
     *,
     actor_id: str | None = None,
 ) -> dict:
-    from storage.mcp_wizard_storage import save_package
-
     doc = {
         "_id": package_doc_id(tenant_id, server_id),
         "tenant_id": tenant_id,
@@ -159,8 +199,37 @@ async def save_package_doc(
     if actor_id:
         doc["updated_by"] = actor_id
         doc.setdefault("created_by", actor_id)
+    return doc
+
+
+async def save_package_doc(
+    storage: Any,
+    tenant_id: str,
+    server_id: str,
+    pkg_meta: dict,
+    *,
+    actor_id: str | None = None,
+) -> dict:
+    from storage.mcp_wizard_storage import save_package
+
+    doc = _package_doc_payload(tenant_id, server_id, pkg_meta, actor_id=actor_id)
     await save_package(storage, doc)
     return doc
+
+
+async def save_package_doc_unless_build_in_flight(
+    storage: Any,
+    tenant_id: str,
+    server_id: str,
+    pkg_meta: dict,
+    *,
+    actor_id: str | None = None,
+) -> bool:
+    """Persist a new upload only when no build/smoke job or delete-lease holds this server."""
+    from storage.mcp_wizard_storage import save_package_unless_build_in_flight
+
+    doc = _package_doc_payload(tenant_id, server_id, pkg_meta, actor_id=actor_id)
+    return bool(await save_package_unless_build_in_flight(storage, doc))
 
 
 async def get_package_meta(storage: Any, tenant_id: str, server_id: str) -> dict | None:
@@ -494,6 +563,40 @@ async def update_package_meta_if_job(
         )
     current = await get_package_meta(storage, tenant_id, server_id) or {}
     if str(current.get("job_id") or "") != jid:
+        return False
+    await update_package_meta(storage, tenant_id, server_id, patch, actor_id=actor_id)
+    return True
+
+
+async def update_package_meta_if_upload(
+    storage: Any,
+    tenant_id: str,
+    server_id: str,
+    upload_id: str,
+    patch: dict,
+    *,
+    actor_id: str | None = None,
+) -> bool:
+    """Merge ``patch`` only when ``upload_id`` matches, no delete-lease, and status is not in-flight."""
+    uid = str(upload_id or "").strip()
+    if not uid:
+        return False
+    doc_id = package_doc_id(tenant_id, server_id)
+    if hasattr(storage, "update_mcp_package_meta_if_upload"):
+        return bool(
+            await storage.update_mcp_package_meta_if_upload(
+                doc_id,
+                uid,
+                patch,
+                actor_id=actor_id,
+            )
+        )
+    current = await get_package_meta(storage, tenant_id, server_id) or {}
+    if str(current.get("upload_id") or "") != uid:
+        return False
+    if current.get(MCP_PACKAGE_DELETE_RESERVATION_FIELD):
+        return False
+    if str(current.get("status") or "").strip() in PACKAGE_BUILD_IN_FLIGHT_STATUSES:
         return False
     await update_package_meta(storage, tenant_id, server_id, patch, actor_id=actor_id)
     return True
