@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from llm.agent_model_params import DEFAULT_AGENT_MODEL
 from tools.unified_diff import UnifiedDiffError, apply_unified_diff
-from tools.call_scope import SCOPED_TOOLS, call_scope_args
+from tools.call_scope import SCOPED_TOOLS, call_scope_args, scoped_run_id
 from tools.web_search import web_search
 from deploy.stack_detector import detect_stack
 from deploy.repair import analyze_and_repair
@@ -304,8 +304,9 @@ def _forward_refusal(res: Any, path: str) -> Optional[Dict[str, Any]]:
 
 
 class AgentToolDispatcher:
-    def __init__(self, agent: Any):
+    def __init__(self, agent: Any, round_model: Optional[str] = None):
         self.agent = agent
+        self.round_model = round_model
         self.tool_schemas: Optional[List[Dict]] = None
         self._read_paths: Set[str] = set()
         self._todo_path = ".AppFactory/todos.json"
@@ -338,6 +339,7 @@ class AgentToolDispatcher:
             "analyze_and_repair": self._analyze_and_repair,
             "mcp_build_from_sandbox": self._mcp_build_from_sandbox,
             "mcp_probe_built_image": self._mcp_probe_built_image,
+            "generate_image": self._generate_image,
         }
 
     def register_handler(self, tool_name: str, handler):
@@ -599,8 +601,8 @@ class AgentToolDispatcher:
                     "agent_id": getattr(self.agent, "agent_id", None),
                     "tool": name,
                 },
-                "_run_id": getattr(
-                    getattr(self.agent, "shared_context", None), "run_id", None
+                "_run_id": scoped_run_id(
+                    getattr(self.agent, "shared_context", None)
                 ),
             }
         if name in SCOPED_TOOLS:
@@ -1220,6 +1222,11 @@ class AgentToolDispatcher:
             endpoint_path=args.get("endpoint_path"),
             timeout_seconds=args.get("timeout_seconds"),
         )
+
+    async def _generate_image(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        from tools.image_generation import generate_image_tool
+
+        return await generate_image_tool(self.agent, args, round_model=self.round_model)
 
     async def _deploy_from_artifacts(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Call deploy_service.deploy_from_artifacts_prod; used by deploy GenericAgent."""

@@ -9,6 +9,8 @@ This provides:
 - Event emission for UI updates
 """
 
+from llm.selected_model_routes import SelectedModelRoute
+
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
@@ -29,7 +31,7 @@ from llm.connection_profile import (
 )
 from llm.connection_resolver import resolve_connection_profile
 from llm.model_config import get_context_length_from_cache, get_model_registry
-from llm.request_policy import UNSET
+from llm.request_policy import UNSET, DefaultTemperature
 from agents.terminal_contract import sse_status_for_tool_result
 from agents.vision_tool_result import journal_safe_tool_result
 from tools.mcp_executor import in_fan_out_calls
@@ -130,7 +132,7 @@ class BaseAgent(ABC):
         agent_id: str,
         agent_type: AgentType,
         model: str = DEFAULT_AGENT_MODEL,
-        temperature: Optional[float] = 0.2,
+        temperature: Optional[float] = DefaultTemperature(0.2),
         max_retries: int = 3,
         evaluation_model: str | None = None,  # Override model for task evaluation
         allowed_phases: str | List[str] | None = "all",  # "all" | "none" | list of phase names
@@ -305,6 +307,11 @@ class BaseAgent(ABC):
                 "started_at": capture["started_at"],
                 "completed_at": datetime.now(timezone.utc).isoformat(),
                 "model": capture.get("model"),
+                "requested_route": (result.get("requested_route") if isinstance(result, dict) else None) or capture.get("model"),
+                "actual_route": result.get("actual_route") if isinstance(result, dict) else None,
+                "response_model": result.get("response_model") if isinstance(result, dict) else None,
+                "fallback_used": result.get("fallback_used") if isinstance(result, dict) else None,
+                "cost_usd": result.get("cost_usd") if isinstance(result, dict) else None,
                 "request": {
                     "system": system_text,
                     "messages": msgs,
@@ -459,7 +466,8 @@ class BaseAgent(ABC):
         tool_registry,
         llm_client,
         event_emitter,
-        mcp_executor=None
+        mcp_executor=None,
+        cancellation_token=None,
     ):
         """Inject dependencies (called by orchestrator)"""
         self.shared_context = shared_context
@@ -467,6 +475,8 @@ class BaseAgent(ABC):
         self.llm_client = llm_client
         self.event_emitter = event_emitter
         self.mcp_executor = mcp_executor
+        if cancellation_token is not None:
+            self.cancellation_token = cancellation_token
     
     def get_display_name(self) -> str:
         t = str(self.agent_type)
@@ -671,7 +681,13 @@ class BaseAgent(ABC):
                 profile, _, _ = await resolve_connection_profile(
                     routing.storage,
                     routing.tenant_id,
-                    model_id=selected_model,
+                    model_id=(
+                        SelectedModelRoute(routing.pinned_native_model_id)
+                        if pinned_slug == "system"
+                        and routing.pinned_native_model_id
+                        and not isinstance(selected_model, SelectedModelRoute)
+                        else selected_model
+                    ),
                     explicit_bifrost_key=routing.explicit_bifrost_key,
                     pinned_connection_slug=pinned_slug,
                 )
@@ -697,6 +713,7 @@ class BaseAgent(ABC):
         # must not fail the run. Shared with the plugin's sibling budget knobs so both
         # coerce identically. 0 / absent → window default (override is not > 0).
         from plugins.context_compaction import _coerce_number
+
         override = _coerce_number(budget_tokens_override, 0, int)
         if override > 0:
             # Clamp to the same window fraction as the auto-default (and the plugin's
@@ -2165,7 +2182,9 @@ class BaseAgent(ABC):
         if tool_id in ("create_file", "edit_file", "find_replace_in_file") and not params.get(
             "_run_id"
         ):
-            run_id = getattr(self.shared_context, "run_id", None)
+            from tools.call_scope import scoped_run_id
+
+            run_id = scoped_run_id(self.shared_context)
             if run_id:
                 params = {**params, "_run_id": run_id}
 

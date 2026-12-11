@@ -76,7 +76,11 @@ async def restore_checkpoint(orch, project_id, run_id, point_id, tenant_id):
         except CheckpointError as exc:
             raise RestoreError(exc.code, exc.status_code) from exc
         op = await operations.claim(
-            project_id, run_id, point_id, previous_operation=previous_operation
+            project_id,
+            run_id,
+            point_id,
+            previous_operation=previous_operation,
+            source_spend_limit_usd=source.get("spend_limit_usd"),
         )
         try:
             context_id = await client.restore(point["point_id"])

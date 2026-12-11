@@ -100,6 +100,7 @@ from utils.phase_output_contract import PhaseOutputSchemaError, validate_phase_o
 
 logger = logging.getLogger(__name__)
 _MISSING = object()
+_SPEND_STOP_DECISION_WAIT_S = 5.0
 
 # AppFactory-280: a2a_agent node states in which the external MAS task is still
 # in flight — anything else (COMPLETED/FAILED/CANCELED/INPUT_REQUIRED/REJECTED/
@@ -353,7 +354,15 @@ class WorkflowEngine:
                         node_id=phase_start_node_id,
                     )
                     await self._create_snapshot(project_id, current_phase_label)
-                await self._finalize_workflow(project_id)
+                project = self.orch.active_projects.get(project_id) or {}
+                await self._await_spend_stop_decision(
+                    project_id, project.get("run_id")
+                )
+                if self.orch._is_cancelled(project_id):
+                    return {"status": "cancelled"}
+                finalized = await self._finalize_workflow(project_id)
+                if finalized == {"status": "cancelled"}:
+                    return finalized
                 logger.info("[ENGINE] Reached end node for project %s", project_id)
                 break
 
@@ -415,6 +424,11 @@ class WorkflowEngine:
                 reject_feedback = None  # consume-once: only the rejected edge's target sees it
                 reject_feedback_from_gate = False
                 format_only_retry = False
+                if self.orch._is_cancelled(project_id) or (
+                    isinstance(node_result, dict)
+                    and node_result.get("status") == "cancelled"
+                ):
+                    return {"status": "cancelled"}
             else:
                 node_result = None
 
@@ -1831,6 +1845,18 @@ class WorkflowEngine:
         reject_feedback: Optional[str],
         format_only: bool = False,
     ) -> dict:
+        project = self.orch.active_projects.get(project_id) or {}
+        run_id = project.get("run_id")
+        if run_id:
+            from orchestration.spend_control import notify_spend_recorded
+
+            # Re-check after prior charges: resume/refine may enter over limit.
+            await notify_spend_recorded(
+                self.orch.storage, project_id=project_id, run_id=run_id
+            )
+            await self._await_spend_stop_decision(project_id, run_id)
+            if self.orch._is_cancelled(project_id):
+                return {"status": "cancelled"}
         node_type = node.get("type")
         default_reads = workflow_def.get("default_reads")
         execution_mode = normalize_workflow_execution_mode(workflow_def.get("execution_mode"))
@@ -2141,17 +2167,32 @@ class WorkflowEngine:
 
     # ── lifecycle helpers ────────────────────────────────────────
 
+    async def _await_spend_stop_decision(
+        self, project_id: str, run_id: str | None
+    ) -> None:
+        if not run_id:
+            return
+        await self.orch.projects.wait_for_spend_stop_decision(
+            project_id, run_id, _SPEND_STOP_DECISION_WAIT_S
+        )
+
     async def _finalize_workflow(self, project_id: str):
         ref = current_attempt()
         if ref is not None:
-            receipt = await self.orch.storage.finish_terminal_attempt(
-                ref.project_id,
-                ref.run_id,
-                ref.attempt_id,
-                "completed",
-                phase="completed",
-                event_payload={"project_id": project_id},
-            )
+            try:
+                receipt = await self.orch.storage.finish_terminal_attempt(
+                    ref.project_id,
+                    ref.run_id,
+                    ref.attempt_id,
+                    "completed",
+                    phase="completed",
+                    event_payload={"project_id": project_id},
+                    abort_before_reserve=lambda: self.orch._is_cancelled(project_id),
+                )
+            except TerminalTransitionConflict:
+                if self.orch._is_cancelled(project_id):
+                    return {"status": "cancelled"}
+                raise
             if receipt.get("current_attempt") is False:
                 raise TerminalTransitionConflict("Workflow attempt has been superseded")
             project = self._get_project(project_id)

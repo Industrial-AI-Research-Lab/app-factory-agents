@@ -18,7 +18,8 @@ import time
 from numbers import Real
 from typing import Any, Dict, List, Optional, Sequence
 
-from llm.agent_model_params import DEFAULT_AGENT_MODEL
+from llm.agent_model_params import DEFAULT_AGENT_MODEL, materialize_agent_model_params
+from llm.request_policy import DefaultTemperature, TEMPERATURE_DEFAULTED
 from llm.errors import StructuredOutputRejectedError
 from .agent_clone import clone_agent_for_task
 from .base import BaseAgent, AgentType
@@ -98,6 +99,10 @@ class GenericAgent(BaseAgent):
     """Config-driven agent. All behavior comes from `config` dict."""
 
     def __init__(self, config: Dict[str, Any]):
+        config = materialize_agent_model_params(config)
+        temperature = config["temperature"]
+        if temperature is not None and (config.get("metadata") or {}).get(TEMPERATURE_DEFAULTED):
+            temperature = DefaultTemperature(temperature)
         agent_type = _resolve_agent_type(config.get("type", "generic"))
 
         runtime_tenant = str(config.get("tenant_id") or "").strip()
@@ -108,7 +113,7 @@ class GenericAgent(BaseAgent):
             agent_id=wire_id,
             agent_type=agent_type,
             model=config.get("model", DEFAULT_AGENT_MODEL),
-            temperature=config.get("temperature", 1),
+            temperature=temperature,
             evaluation_model=config.get("evaluation_model"),
             allowed_phases=config.get("allowed_phases", "all"),
         )
@@ -336,7 +341,8 @@ class GenericAgent(BaseAgent):
             task,
             delegation_targets=delegation_targets,
         )
-        dispatcher = AgentToolDispatcher(self)
+        round_model = self._resolve_project_model()
+        dispatcher = AgentToolDispatcher(self, round_model=round_model)
 
         # Plugin host (ADR-0004): streaming path only, config chain resolved
         # once per execution. pre_flight fires before the Assembled Context is
@@ -348,7 +354,7 @@ class GenericAgent(BaseAgent):
                 shared_context=self.shared_context,
                 event_emitter=self.event_emitter,
                 agent_id=self.agent_id,
-                model=self._resolve_project_model(),
+                model=round_model,
                 task_id=TaskSchema.get_id(task),
                 cancellation_token=self.cancellation_token,
                 llm_caller=self._plugin_llm_call,
@@ -398,10 +404,12 @@ class GenericAgent(BaseAgent):
                 resume_pairs=resume_pairs,
                 plugin_host=plugin_host,
                 seeder_on=seeder_on,
+                round_model=round_model,
             )
         else:
             return await self._run_simple_runner(
-                task, user_content, tools, dispatcher, effective_system_prompt
+                task, user_content, tools, dispatcher, effective_system_prompt,
+                round_model=round_model,
             )
 
     async def _archive_refs_present(self) -> bool:
@@ -516,6 +524,7 @@ class GenericAgent(BaseAgent):
         resume_pairs: Optional[List[Dict[str, Any]]] = None,
         plugin_host=None,
         seeder_on: bool = False,
+        round_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         _seq = [0]
 
@@ -572,7 +581,7 @@ class GenericAgent(BaseAgent):
             llm_client=self.llm_client,
             tools=tools,
             tool_handler=dispatcher.handle,
-            model=self._resolve_project_model(),
+            model=round_model if round_model is not None else self._resolve_project_model(),
             reasoning_effort=self._resolve_reasoning_effort(self.reasoning_effort),
             temperature=self._resolve_temperature(self.temperature),
             max_tool_rounds=self._resolve_step_limit(self.step_limit),
@@ -914,12 +923,13 @@ class GenericAgent(BaseAgent):
     async def _run_simple_runner(
         self, task: Dict[str, Any], user_content: str,
         tools: List[Dict], dispatcher: AgentToolDispatcher, effective_system_prompt: str,
+        round_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         runner = SimpleAgentRunner(
             llm_client=self.llm_client,
             tools=tools,
             tool_handler=dispatcher.handle,
-            model=self._resolve_project_model(),
+            model=round_model if round_model is not None else self._resolve_project_model(),
             reasoning_effort=self._resolve_reasoning_effort(self.reasoning_effort),
             temperature=self._resolve_temperature(self.temperature),
             max_steps=self._resolve_step_limit(self.step_limit),
@@ -1033,7 +1043,8 @@ class GenericAgent(BaseAgent):
         if not tools:
             return {"content": "", "tools_used": [], "wrote": False, "had_tools": False, "tool_results": []}
 
-        dispatcher = AgentToolDispatcher(self)
+        round_model = self._resolve_project_model(subsystem="question_handler")
+        dispatcher = AgentToolDispatcher(self, round_model=round_model)
         used: List[str] = []
         results: List[Dict[str, Any]] = []
         base_handler = dispatcher.handle
@@ -1096,7 +1107,7 @@ class GenericAgent(BaseAgent):
             llm_client=self.llm_client,
             tools=tools,
             tool_handler=_recording_handler,
-            model=self._resolve_project_model(subsystem="question_handler"),
+            model=round_model,
             reasoning_effort=self._resolve_reasoning_effort(self.reasoning_effort),
             temperature=self._resolve_temperature(self.temperature),
             max_steps=max_steps,

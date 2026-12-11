@@ -14,6 +14,7 @@ from agents.vision_tool_result import (
     vision_chat_followups_from_tool_result,
 )
 from llm.async_buffer import AsyncBuffer
+from llm.request_policy import DefaultTemperature
 from agents.tool_failure_budget import ToolFailureBudget
 from telemetry.tool_call_logs import tool_call_log_scope
 
@@ -45,7 +46,7 @@ class SimpleAgentRunner:
         tool_handler: ToolHandler,
         local_tools: Optional[Dict[str, ToolHandler]] = None,
         model: Optional[str] = None,
-        temperature: Optional[float] = 0.2,
+        temperature: Optional[float] = DefaultTemperature(0.2),
         max_steps: int = 30,
         reasoning_effort: Optional[str] = None,
         buffer: Optional[AsyncBuffer] = None,
@@ -69,7 +70,9 @@ class SimpleAgentRunner:
         self.tool_handler = tool_handler
         self.local_tools = dict(local_tools or {})
         self.model = model
-        self.temperature = None if temperature is None else float(temperature)
+        self.temperature = temperature if isinstance(temperature, DefaultTemperature) else (
+            None if temperature is None else float(temperature)
+        )
         self.max_steps = int(max_steps)
         self.reasoning_effort = reasoning_effort
         self.buffer = buffer or AsyncBuffer()
@@ -214,6 +217,11 @@ class SimpleAgentRunner:
                 "started_at": capture.get("started_at"),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
                 "model": kwargs.get("model"),
+                "requested_route": resp_dict.get("requested_route") or kwargs.get("model"),
+                "actual_route": resp_dict.get("actual_route"),
+                "response_model": resp_dict.get("response_model"),
+                "fallback_used": resp_dict.get("fallback_used"),
+                "cost_usd": resp_dict.get("cost_usd"),
                 "request": {
                     "system": system,
                     "messages": scrub_for_capture(messages),

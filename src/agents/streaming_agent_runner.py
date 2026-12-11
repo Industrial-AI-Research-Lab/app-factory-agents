@@ -446,6 +446,7 @@ class StreamingAgentRunner:
         text_done_full: Optional[str] = None
         response_id: Optional[str] = None
         cache: Optional[Dict[str, Any]] = None
+        route_metadata: Dict[str, Any] = {}
 
         for ev in events:
             t = ev.get("type", "")
@@ -477,6 +478,10 @@ class StreamingAgentRunner:
             elif t == "response.started":
                 response_id = ev.get("response_id") or response_id
             elif t == "response.done":
+                route_metadata = {
+                    key: ev.get(key)
+                    for key in ("requested_route", "actual_route", "response_model", "fallback_used", "cost_usd")
+                }
                 if ev.get("usage"):
                     usage = ev["usage"]
                 if ev.get("stop_reason"):
@@ -495,6 +500,7 @@ class StreamingAgentRunner:
             "error": error,
             "response_id": response_id,
             "cache": cache,
+            **route_metadata,
         }
 
     async def _finalize_capture(
@@ -525,6 +531,11 @@ class StreamingAgentRunner:
                 "started_at": capture.get("started_at"),
                 "completed_at": datetime.now(timezone.utc).isoformat(),
                 "model": kwargs.get("model"),
+                "requested_route": response.get("requested_route") or kwargs.get("model"),
+                "actual_route": response.get("actual_route"),
+                "response_model": response.get("response_model"),
+                "fallback_used": response.get("fallback_used"),
+                "cost_usd": response.get("cost_usd"),
                 "request": {
                     "system": system,
                     "messages": messages,

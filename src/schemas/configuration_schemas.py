@@ -323,6 +323,7 @@ class AgentConfigurationCreate(BaseModel):
     agent_class: str = Field("GenericAgent", description="Python class name")
     model: str = Field(DEFAULT_AGENT_MODEL, description="LLM model identifier")
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
+    metadata: Optional[Dict[str, Any]] = None
     system_prompt: str = Field(..., description="System prompt for the agent")
     allowed_phases: List[str] = Field(default_factory=list)
     eval_keywords: List[str] = Field(
@@ -411,6 +412,7 @@ class AgentConfigurationUpdate(BaseModel):
     category: Optional[str] = Field(None, max_length=AGENT_CATEGORY_MAX_LEN)
     model: Optional[str] = None
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
+    metadata: Optional[Dict[str, Any]] = None
     system_prompt: Optional[str] = None
     allowed_phases: Optional[List[str]] = None
     eval_keywords: Optional[List[str]] = Field(
@@ -577,6 +579,7 @@ class AgentConfigurationResponse(BaseModel):
     agent_class: str = "GenericAgent"
     model: str = DEFAULT_AGENT_MODEL
     temperature: Optional[float] = None
+    metadata: Optional[Dict[str, Any]] = None
     system_prompt: str = ""
     allowed_phases: List[str] = Field(default_factory=list)
     eval_keywords: List[str] = Field(
@@ -1644,12 +1647,29 @@ class RunConfigurationCreate(BaseModel):
         None,
         description="Gate approval mode a launch inherits when it doesn't pick its own: 'human' pauses at each gate, 'auto' skips them. None leaves the decision to the launch (which defaults to human).",
     )
+    spend_limit_usd: Optional[float] = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Optional Run Spend Limit in USD (UI: Бюджет прогона). "
+            "Copied onto the Run at start; null/omit means no money limit. "
+            "Zero and negative are rejected."
+        ),
+    )
     metadata: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Optional opaque metadata (e.g. seed_description_baseline)",
     )
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("spend_limit_usd", mode="before")
+    @classmethod
+    def reject_boolean_spend_limit(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("spend_limit_usd must be a number, not a boolean")
+        return value
 
 
 class RunConfigurationUpdate(BaseModel):
@@ -1669,7 +1689,23 @@ class RunConfigurationUpdate(BaseModel):
     plugins: Optional[Dict[str, Dict[str, Any]]] = None
     is_default: Optional[bool] = None
     approval_mode: Optional[Literal["human", "auto"]] = None
+    spend_limit_usd: Optional[float] = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Optional Run Spend Limit in USD. Explicit null clears the limit; "
+            "omit leaves unchanged. Zero and negative are rejected."
+        ),
+    )
     metadata: Optional[Dict[str, Any]] = None
+
+    @field_validator("spend_limit_usd", mode="before")
+    @classmethod
+    def reject_boolean_spend_limit(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("spend_limit_usd must be a number, not a boolean")
+        return value
 
     @field_validator("is_default", mode="before")
     @classmethod
@@ -1696,6 +1732,12 @@ class RunConfigurationResponse(BaseModel):
     plugins: Optional[Dict[str, Dict[str, Any]]] = None
     is_default: bool = False
     approval_mode: Optional[Literal["human", "auto"]] = None
+    spend_limit_usd: Optional[float] = Field(
+        None,
+        gt=0,
+        allow_inf_nan=False,
+        description="Optional Run Spend Limit in USD; null means no money limit.",
+    )
     metadata: Dict[str, Any] = Field(default_factory=dict)
     identity_locked: bool = Field(
         False,
@@ -1707,6 +1749,13 @@ class RunConfigurationResponse(BaseModel):
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("spend_limit_usd", mode="before")
+    @classmethod
+    def reject_boolean_spend_limit(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("spend_limit_usd must be a number, not a boolean")
+        return value
 
     @model_validator(mode="before")
     @classmethod

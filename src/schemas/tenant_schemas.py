@@ -68,7 +68,7 @@ class TenantResponse(BaseModel):
 class AssistantModel(BaseModel):
     model_config = {"extra": "forbid"}
     connection_slug: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
-    model_id: str = Field(pattern=r"^[^/\s]+/[^/\s]+$", max_length=256)
+    model_id: str = Field(pattern=r"^[^/\s][^/\r\n]*(?:/[^/\s]+)+$", max_length=256)
 
 
 class TenantSettingsUpdate(BaseModel):

@@ -37,6 +37,7 @@ _MANUAL_BUILTIN_TOOL_IDS = frozenset(
         "grep",
         "mcp_build_from_sandbox",
         "mcp_probe_built_image",
+        "generate_image",
         "read",
         "tavily_search",
     }

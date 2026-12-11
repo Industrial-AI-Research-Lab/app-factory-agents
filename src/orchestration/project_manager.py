@@ -60,6 +60,8 @@ from utils.run_config import normalize_run_config
 
 logger = logging.getLogger(__name__)
 
+_SPEND_STOP_RETRY_DELAYS = (1.0, 2.0)
+
 
 class ProjectManager:
     """
@@ -441,6 +443,9 @@ class ProjectManager:
         if not proj:
             return
         proj["cancelled"] = False
+        proj.pop("_spend_stop_requested", None)
+        proj.pop("_spend_stop_owner", None)
+        proj.pop("_spend_stop_decided", None)
         # Bump epoch so in-flight abnormal finalizers from the pre-revert workflow
         # cannot overwrite the restored project with failed.
         proj["workflow_epoch"] = int(proj.get("workflow_epoch") or 0) + 1
@@ -639,7 +644,8 @@ class ProjectManager:
                     project_id=project_id,
                     run_id=run_id,
                     parent_run_id=None,
-                    forked_from_conversation_index=None
+                    forked_from_conversation_index=None,
+                    spend_limit_usd=normalized_run_config.get("spend_limit_usd"),
                 )
                 await self.storage.update_run_status(run_id, "running")
                 if isinstance(self.storage, MongoStorageBackend):
@@ -806,6 +812,9 @@ class ProjectManager:
         reason: str = "Cancelled by user",
         *,
         already_locked: bool = False,
+        event_payload: dict | None = None,
+        resume_blocked_reason: str | None = None,
+        expected_run_id: str | None = None,
     ):
         """Cancel a running project.
 
@@ -813,16 +822,247 @@ class ProjectManager:
         (e.g. revert paths) — asyncio.Lock is not reentrant.
         """
         if already_locked:
-            await self._cancel_project_unlocked(project_id, reason)
+            await self._cancel_project_unlocked(
+                project_id,
+                reason,
+                event_payload=event_payload,
+                resume_blocked_reason=resume_blocked_reason,
+                expected_run_id=expected_run_id,
+            )
             return
         async with self.get_lock(project_id):
-            await self._cancel_project_unlocked(project_id, reason)
+            await self._cancel_project_unlocked(
+                project_id,
+                reason,
+                event_payload=event_payload,
+                resume_blocked_reason=resume_blocked_reason,
+                expected_run_id=expected_run_id,
+            )
 
-    async def _cancel_project_unlocked(self, project_id: str, reason: str):
-        """Cancel body; caller must own the project lock (or accept races)."""
+    async def request_spend_stop(
+        self,
+        project_id: str,
+        *,
+        limit_usd,
+        known_usd,
+        unknown_count: int = 0,
+        run_id: str | None = None,
+        cancel_project=None,
+    ) -> None:
+        """Sets local cancel flags and returns; durable cancel runs in the background via ``cancel_project``."""
         proj = self.active_projects.get(project_id)
         if not proj:
-            await self._close_unloaded_project(project_id, reason)
+            return
+        if run_id and proj.get("run_id") != run_id:
+            return
+
+        expected_run_id = run_id or proj.get("run_id")
+        if not expected_run_id:
+            return
+        latch = proj.get("_spend_stop_requested")
+        if latch and latch == expected_run_id:
+            return
+
+        # Claim before any await so parallel notify cannot double-schedule.
+        # Owner is this request's Event: only that request may clear its latch.
+        proj["_spend_stop_requested"] = expected_run_id
+        decided = asyncio.Event()
+        proj["_spend_stop_decided"] = decided
+        proj["_spend_stop_owner"] = decided
+        started = False
+
+        def _clear_own_latch(target) -> None:
+            if target is not None and target.get("_spend_stop_owner") is decided:
+                target.pop("_spend_stop_requested", None)
+                target.pop("_spend_stop_owner", None)
+
+        try:
+            try:
+                active = await self.storage.get_active_run(project_id)
+            except Exception:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s run_id=%s — active run read failed; skip spend stop",
+                    project_id,
+                    expected_run_id,
+                )
+                return
+            if not isinstance(active, dict):
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s — no active run; skip spend stop",
+                    project_id,
+                )
+                return
+            active_run_id = active.get("run_id")
+            if active_run_id != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s active_run=%s — skip spend stop",
+                    project_id,
+                    expected_run_id,
+                    active_run_id,
+                )
+                return
+            if active.get("run_status") in TERMINAL_PROJECT_STATUSES:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s run_id=%s status=%s — skip spend stop on terminal run",
+                    project_id,
+                    active_run_id,
+                    active.get("run_status"),
+                )
+                return
+            if proj.get("run_id") != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s mem_run=%s — skip flags after active run read",
+                    project_id,
+                    expected_run_id,
+                    proj.get("run_id"),
+                )
+                return
+            if proj.get("_spend_stop_owner") is not decided:
+                return
+
+            already_local = bool(proj.get("cancelled"))
+            if not already_local:
+                proj["cancelled"] = True
+                try:
+                    sc = proj.get("shared_context")
+                    if sc is not None:
+                        setattr(sc, "_cancelled", True)
+                except Exception:
+                    pass
+                try:
+                    token = proj.get("token")
+                    if token:
+                        token.cancel()
+                except Exception:
+                    pass
+            from api.services.spend_summary import finite_float_or_none
+
+            payload = {
+                "project_id": project_id,
+                "reason": "spend_limit",
+                "limit": finite_float_or_none(limit_usd),
+                "known": finite_float_or_none(known_usd),
+                "unknown_count": int(unknown_count),
+            }
+            cancel = cancel_project or self.cancel_project
+
+            async def _run_cancel() -> None:
+                attempts = 1 + len(_SPEND_STOP_RETRY_DELAYS)
+                for attempt in range(attempts):
+                    if attempt > 0:
+                        await asyncio.sleep(_SPEND_STOP_RETRY_DELAYS[attempt - 1])
+                    current = self.active_projects.get(project_id)
+                    if current is None:
+                        return
+                    if current.get("_spend_stop_owner") is not decided:
+                        return
+                    if current.get("run_id") != expected_run_id:
+                        logger.warning(
+                            "[SPEND_LIMIT] project_id=%s latch_run=%s current_run=%s — abandon spend stop after run switch",
+                            project_id,
+                            expected_run_id,
+                            current.get("run_id"),
+                        )
+                        _clear_own_latch(current)
+                        return
+                    try:
+                        await cancel(
+                            project_id,
+                            "spend_limit",
+                            event_payload=payload,
+                            resume_blocked_reason="spend_limit",
+                            expected_run_id=expected_run_id,
+                        )
+                        return
+                    except TerminalTransitionConflict:
+                        logger.warning(
+                            "[SPEND_LIMIT] project_id=%s — durable cancel lost a terminal race",
+                            project_id,
+                        )
+                        _clear_own_latch(self.active_projects.get(project_id))
+                        return
+                    except Exception:
+                        logger.exception(
+                            "[SPEND_LIMIT] project_id=%s attempt=%s/%s — background cancel_project failed",
+                            project_id,
+                            attempt + 1,
+                            attempts,
+                        )
+                logger.error(
+                    "[SPEND_LIMIT] project_id=%s — durable spend-stop gave up after %s failures",
+                    project_id,
+                    attempts,
+                )
+                _clear_own_latch(self.active_projects.get(project_id))
+
+            asyncio.create_task(_run_cancel())
+            started = True
+        finally:
+            decided.set()
+            if proj.get("_spend_stop_decided") is decided:
+                proj.pop("_spend_stop_decided", None)
+            if not started:
+                _clear_own_latch(proj)
+
+    async def wait_for_spend_stop_decision(
+        self, project_id: str, run_id: str | None, timeout: float
+    ) -> None:
+        proj = self.active_projects.get(project_id)
+        if not proj or not run_id:
+            return
+        if proj.get("_spend_stop_requested") != run_id:
+            return
+        event = proj.get("_spend_stop_decided")
+        if event is None:
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[SPEND_LIMIT] project_id=%s run_id=%s — decision wait timed out",
+                project_id,
+                run_id,
+            )
+
+    async def _cancel_project_unlocked(
+        self,
+        project_id: str,
+        reason: str,
+        *,
+        event_payload: dict | None = None,
+        resume_blocked_reason: str | None = None,
+        expected_run_id: str | None = None,
+    ):
+        """Cancel body; caller must own the project lock (or accept races)."""
+        payload = event_payload or {"project_id": project_id, "reason": reason}
+        proj = self.active_projects.get(project_id)
+        if expected_run_id is not None:
+            mem_run = proj.get("run_id") if isinstance(proj, dict) else None
+            if mem_run != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s mem_run=%s — skip durable cancel",
+                    project_id,
+                    expected_run_id,
+                    mem_run,
+                )
+                raise TerminalTransitionConflict("Active run changed before spend stop")
+            durable_run = await self.storage.get_active_run(project_id)
+            active_run = durable_run.get("run_id") if isinstance(durable_run, dict) else None
+            if active_run != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s active_run=%s — skip durable cancel",
+                    project_id,
+                    expected_run_id,
+                    active_run,
+                )
+                raise TerminalTransitionConflict("Active run changed before spend stop")
+        if not proj:
+            await self._close_unloaded_project(
+                project_id,
+                reason,
+                event_payload=payload,
+                resume_blocked_reason=resume_blocked_reason,
+            )
             return
 
         run_id = proj.get("run_id")
@@ -839,7 +1079,7 @@ class ProjectManager:
             ) in ("completed", "failed"):
                 raise TerminalTransitionConflict("Project already reached a terminal outcome")
 
-        await self.event_emitter.emit(EventSchema.PROJECT_STOPPING, proj.get("run_id"), {"project_id": project_id, "reason": reason})
+        await self.event_emitter.emit(EventSchema.PROJECT_STOPPING, proj.get("run_id"), payload)
 
         sc = proj.get("shared_context")
         try:
@@ -877,7 +1117,8 @@ class ProjectManager:
                 "cancelled",
                 phase=proj.get("current_phase") or "requirements",
                 reason=reason,
-                event_payload={"project_id": project_id, "reason": reason},
+                event_payload=payload,
+                resume_blocked_reason=resume_blocked_reason,
             )
             if receipt.get("current_attempt") is False:
                 raise TerminalTransitionConflict("Cancellation attempt has been superseded")
@@ -910,10 +1151,7 @@ class ProjectManager:
             except Exception as e:
                 logger.warning(f"Failed to update run status on cancel: {e}")
         
-        await self.event_emitter.emit(EventSchema.PROJECT_STOPPED, proj.get("run_id"), {
-            "project_id": project_id,
-            "reason": reason,
-        })
+        await self.event_emitter.emit(EventSchema.PROJECT_STOPPED, proj.get("run_id"), payload)
 
     async def stop_for_revert(self, project_id: str) -> None:
         proj = self.active_projects.get(project_id)
@@ -930,9 +1168,17 @@ class ProjectManager:
             mark_workflow_task_explicit_cancel(task)
             task.cancel()
 
-    async def _close_unloaded_project(self, project_id: str, reason: str) -> None:
+    async def _close_unloaded_project(
+        self,
+        project_id: str,
+        reason: str,
+        *,
+        event_payload: dict | None = None,
+        resume_blocked_reason: str | None = None,
+    ) -> None:
         """Nothing has loaded the project since the backend restarted, so there is no run to
         stop: the cancel is recorded in storage the way a finished run is."""
+        payload = event_payload or {"project_id": project_id, "reason": reason}
         doc = await self.storage.load_project(project_id)
         if not doc or doc.get("status") in TERMINAL_PROJECT_STATUSES:
             return
@@ -952,7 +1198,8 @@ class ProjectManager:
                 "cancelled",
                 phase=doc.get("current_phase") or "requirements",
                 reason=reason,
-                event_payload={"project_id": project_id, "reason": reason},
+                event_payload=payload,
+                resume_blocked_reason=resume_blocked_reason,
             )
             if receipt.get("current_attempt") is False:
                 raise TerminalTransitionConflict("Cancellation attempt has been superseded")
@@ -968,10 +1215,7 @@ class ProjectManager:
                 )
         # project_stopped must carry a run id, and a project that never got a run has none.
         if run_id and not inspect.iscoroutinefunction(finish_attempt):
-            await self.event_emitter.emit(EventSchema.PROJECT_STOPPED, run_id, {
-                "project_id": project_id,
-                "reason": reason,
-            })
+            await self.event_emitter.emit(EventSchema.PROJECT_STOPPED, run_id, payload)
 
     async def wait_for_task_completion(self, project_id: str, timeout: float = 10.0) -> bool:
         """Wait for the active workflow task to stop after cancellation."""

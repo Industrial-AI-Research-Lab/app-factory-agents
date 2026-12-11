@@ -154,6 +154,9 @@ class Orchestrator:
         
         # Initialize specialized managers
         self.projects = ProjectManager(storage_backend, llm_client, event_emitter, container_manager, message_store)
+        from orchestration.spend_control import register_spend_stop_requester
+
+        register_spend_stop_requester(self.request_spend_stop)
         self.approvals = ApprovalManager(
             storage_backend, event_emitter, self.snapshot_manager, message_store,
             container_manager=container_manager, artifact_store=self.artifact_store
@@ -310,24 +313,65 @@ class Orchestrator:
             project_configuration=project_configuration,
         )
     
+    async def request_spend_stop(self, project_id: str, **kwargs) -> None:
+        await self.projects.request_spend_stop(
+            project_id, cancel_project=self.cancel_project, **kwargs
+        )
+
     async def cancel_project(
         self,
         project_id: str,
         reason: str = "Cancelled by user",
         *,
         already_locked: bool = False,
+        event_payload: dict | None = None,
+        resume_blocked_reason: str | None = None,
+        expected_run_id: str | None = None,
     ):
+        if expected_run_id is not None:
+            proj = self.projects.active_projects.get(project_id)
+            mem_run = proj.get("run_id") if isinstance(proj, dict) else None
+            if mem_run != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s mem_run=%s — skip cancel before A2A",
+                    project_id,
+                    expected_run_id,
+                    mem_run,
+                )
+                raise TerminalTransitionConflict("Active run changed before spend stop")
+            active = await self.storage.get_active_run(project_id)
+            active_run = active.get("run_id") if isinstance(active, dict) else None
+            if active_run != expected_run_id:
+                logger.warning(
+                    "[SPEND_LIMIT] project_id=%s expected_run=%s active_run=%s — skip cancel before A2A",
+                    project_id,
+                    expected_run_id,
+                    active_run,
+                )
+                raise TerminalTransitionConflict("Active run changed before spend stop")
         async with project_sandbox_work(self, project_id):
             try:
-                await self.request_active_a2a_task_cancellation(project_id, reason=reason)
+                await self.request_active_a2a_task_cancellation(
+                    project_id, reason=reason, expected_run_id=expected_run_id
+                )
             except Exception:
                 logger.exception(
                     "[A2A_RECOVER] project_id=%s action=project_cancel_remote status=failed",
                     project_id,
                 )
             finally:
+                cancel_kwargs = {}
+                if event_payload is not None:
+                    cancel_kwargs["event_payload"] = event_payload
+                if resume_blocked_reason is not None:
+                    cancel_kwargs["resume_blocked_reason"] = resume_blocked_reason
+                if expected_run_id is not None:
+                    cancel_kwargs["expected_run_id"] = expected_run_id
                 await self.projects.cancel_project(
-                    project_id, reason, already_locked=already_locked
+                    project_id,
+                    reason,
+                    already_locked=already_locked,
+                    **cancel_kwargs,
                 )
             wait_for_stop = getattr(self.projects, "wait_for_task_completion", None)
             if inspect.iscoroutinefunction(wait_for_stop) and await wait_for_stop(project_id):
@@ -411,7 +455,9 @@ class Orchestrator:
             or cursor.get("task_id")
         ):
             return False
-        await self.storage.set_run_resume_blocked(run_id, "a2a_submission_outcome_unknown")
+        await self.storage.set_run_resume_blocked(
+            run_id, "a2a_submission_outcome_unknown"
+        )
         closed = await self.storage.close_pending_a2a_submission(
             project_id=project_id,
             node_id=cursor["node_id"],
@@ -427,7 +473,11 @@ class Orchestrator:
         return closed
 
     async def request_active_a2a_task_cancellation(
-        self, project_id: str, *, reason: str
+        self,
+        project_id: str,
+        *,
+        reason: str,
+        expected_run_id: str | None = None,
     ) -> bool:
         """Request cancellation even when the workflow task is no longer in memory."""
         try:
@@ -441,6 +491,14 @@ class Orchestrator:
             )
             return False
         if not cursor or not cursor.get("task_id"):
+            return False
+        if expected_run_id is not None and cursor.get("run_id") != expected_run_id:
+            logger.warning(
+                "[SPEND_LIMIT] project_id=%s expected_run=%s cursor_run=%s — skip A2A cancel",
+                project_id,
+                expected_run_id,
+                cursor.get("run_id"),
+            )
             return False
 
         try:
@@ -2668,12 +2726,14 @@ class Orchestrator:
             logger.warning(f"[DEPLOY] coding_agent config not found, skip delegation for project_id={project_id}")
             return False
         coding_agent = GenericAgent(cfg)
+        proj = self.projects.active_projects.get(project_id) or {}
         coding_agent.inject_dependencies(
             shared_context=None,
             tool_registry=self.tool_registry,
             llm_client=self.llm_client,
             event_emitter=self.event_emitter,
             mcp_executor=self.mcp_executor,
+            cancellation_token=proj.get("token"),
         )
         coding_agent.shared_context = sc
         task = TaskSchema.create(
@@ -2782,6 +2842,7 @@ class Orchestrator:
                     llm_client=self.llm_client,
                     event_emitter=self.event_emitter,
                     mcp_executor=None,
+                    cancellation_token=proj.get("token"),
                 )
             if deploy_agent:
                 deploy_agent.shared_context = sc
